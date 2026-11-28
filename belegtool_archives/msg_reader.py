@@ -259,6 +259,7 @@ class MsgMessage:
         self._depth = 0 if parent is None else parent._depth + 1
         self._cache = {}
         # One decompressed-RTF budget per FILE: embedded messages draw from their parent's.
+        self._attach_index = {} if parent is None else parent._attach_index      # one directory walk per FILE (r4 R4-3)
         self._rtf_left = [MAX_RTF_TOTAL_BYTES] if parent is None else parent._rtf_left
         self._read_left = [MAX_READ_BYTES] if parent is None else parent._read_left
         header = 32 if parent is None else 24
@@ -319,7 +320,10 @@ class MsgMessage:
     # -- content ------------------------------------------------------------------------------------------------------
     @property
     def subject(self) -> Optional[str]:
-        return self._string("0037")
+        try:
+            return self._string("0037", cap=MAX_NAME_BYTES)
+        except MsgTooLarge:                           # a "subject" of megabytes is not one (it became the file name: r4 R4-5c)
+            return None
 
     @property
     def date(self) -> Optional[_dt.datetime]:
@@ -416,18 +420,24 @@ class MsgMessage:
             raise MsgError(detail if "beschädigt" in detail else "RTF-Text beschädigt (%s)" % detail)
         return None
 
+    def _attachment_storages(self) -> List[str]:
+        """``__attach…`` storage names directly under this message. ``olefile.listdir`` walks the WHOLE directory: it runs
+        once per file (index prefix -> names) instead of once per embedded message — 300 embedded messages in a 40 000
+        storage file took 5.7 s (audit r4 R4-3)."""
+        index = self._attach_index
+        if "built" not in index:
+            index["built"] = True
+            for entry in self._ole.listdir(False, True):
+                for k, part in enumerate(entry):
+                    if part.startswith("__attach"):
+                        names = index.setdefault(tuple(entry[:k]), {})
+                        names[part] = None                # insertion-ordered set
+        return list(index.get(tuple(self._prefix), ()))
+
     def attachments(self) -> Iterator[MsgAttachment]:
         """Attachments in directory order, created lazily (a hostile file with thousands of them costs only
         what the caller consumes). An attachment storage that cannot be read is yielded as ``unsupported``."""
-        seen = set()
-        n = len(self._prefix)
-        for entry in self._ole.listdir(False, True):
-            if len(entry) <= n or entry[:n] != self._prefix:
-                continue
-            name = entry[n]
-            if not name.startswith("__attach") or name in seen:
-                continue
-            seen.add(name)
+        for name in self._attachment_storages():
             try:
                 yield MsgAttachment(self, name)
             except GeneratorExit:
