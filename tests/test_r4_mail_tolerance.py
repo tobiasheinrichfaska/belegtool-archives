@@ -151,14 +151,14 @@ def test_five_thousand_candidate_boundaries_are_bounded():
 
 def test_thousands_of_sloppy_child_multiparts_do_not_thrash_the_regex_cache():
     """Every candidate is checked with ``str.find`` — a regex compiled per candidate cost 35 s for 5000 parts x 20 candidates
-    (the ``re`` cache holds 512 patterns). Compared with the SAME mail with one candidate per part, in fresh interpreters."""
+    (the ``re`` cache holds 512 patterns): about 6x the time of the SAME mail with one candidate per part, 2x with ``str.find``."""
     def mail_with(candidates):
         return ("kids = ''.join('--B\\r\\nContent-Type: multipart/mixed; ' + ' '.join('boundary=\"K%d_%d\"' % (k, i) for i in range(" + str(candidates) +
                 ")) + ' x\\r\\n\\r\\nno boundary line here\\r\\n' for k in range(2000))\n"
                 "data = (MAIL_HEAD + 'Content-Type: multipart/mixed; boundary=\"B\"\\r\\n\\r\\n' + kids + '--B--\\r\\n').encode()")
-    control, _ = measure(mail_with(1), MAIL_HEAD=MAIL_HEAD)
-    hostile, _ = measure(mail_with(20), MAIL_HEAD=MAIL_HEAD)
-    assert hostile < 3 * control + 0.3, (control, hostile)
+    control = min(measure(mail_with(1), MAIL_HEAD=MAIL_HEAD)[0] for _ in range(3))      # best of three: a loaded CI box
+    hostile = min(measure(mail_with(20), MAIL_HEAD=MAIL_HEAD)[0] for _ in range(3))     # slows both, a regex per candidate x6
+    assert hostile < 4 * control + 0.3, (control, hostile)
 
 
 def test_a_large_body_without_a_boundary_line_is_scanned_not_copied():

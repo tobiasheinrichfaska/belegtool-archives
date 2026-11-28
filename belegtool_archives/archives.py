@@ -540,13 +540,31 @@ _STRUCTURE_HEADERS = frozenset({"content-type", "content-disposition", "content-
 _BOUNDARY_PARAM = re.compile(r'(?:^|[;\s])boundary\s*=\s*(?:"([^"\r\n]{1,200})"|([^\s;"]{1,200}))', re.IGNORECASE)
 
 
+def _quoted_semicolons(value: str) -> int:
+    """Semicolons inside a quoted string (an unterminated quote runs to the end). ``email.message._parseparam`` (CPython
+    <= 3.12.x) re-counts the whole prefix for every one of them: ~92 ms for a 16 KB header of ``"`` + 16 000 ``;``
+    (audit r4 R4-2, measured: ``str.count`` called once per semicolon). Linear, C-speed."""
+    parts = value.replace('\\"', "").split('"')
+    return sum(parts[i].count(";") for i in range(1, len(parts), 2))
+
+
+#: A parameter header above this many characters is only handed to the stdlib parameter parser when it holds at most
+#: ``_MAX_QUOTED_SEMICOLONS`` semicolons inside quotes (real values: 0-2).
+_PARAM_SAFE_CHARS = 256
+_MAX_QUOTED_SEMICOLONS = 32
+
+
+def _param_hazard(value: str) -> bool:
+    return len(value) > _PARAM_SAFE_CHARS and _quoted_semicolons(value) > _MAX_QUOTED_SEMICOLONS
+
+
 def _reduced_structure_header(value: str) -> str:
     """What the parser gets of a structural header above the cap: its leading ``type/subtype`` (or disposition /
     encoding token) and, for a Content-Type, the boundary found by a LINEAR scan. The stdlib's own parameter parser
     is quadratic on unbalanced quotes in some Python versions (3.12.3: 800 KB of ``;`` after one ``"`` runs for
     minutes), so it must never see the full value."""
     head = value[:200].split(";", 1)[0].strip()
-    found = _BOUNDARY_PARAM.search(value)
+    found = _BOUNDARY_PARAM.search(value) if head.lower().startswith("multipart") else None    # only a multipart needs one
     if found:
         head += '; boundary="%s"' % (found.group(1) or found.group(2))
     return head
@@ -565,8 +583,8 @@ def _clean_cte(value: str) -> str:
 
 class _MailPolicy(policy.Compat32):
     """compat32 (plain-string headers: ``Message.get_content_type`` & co. split the string, linear; ``policy.default``
-    re-ran the structured-header parser ~11x per part, 150 ms for a 15 KB header — audit r3 R3-1), with oversized
-    structural headers reduced at fetch time, a tolerant Content-Transfer-Encoding and, for a
+    re-ran the structured-header parser ~11x per part, 150 ms for a 15 KB header — audit r3 R3-1), with oversized or
+    quote-hazardous structural headers reduced at fetch time, a tolerant Content-Transfer-Encoding and, for a
     multipart whose boundary the strict parse could not use, the boundary found by ``_find_repairs`` (``repairs``
     maps the RAW Content-Type value to its replacement)."""
 
@@ -580,7 +598,7 @@ class _MailPolicy(policy.Compat32):
             elif lname in _STRUCTURE_HEADERS:
                 if self.repairs and lname == "content-type" and value in self.repairs:
                     value = self.repairs[value]
-                elif len(value) > _MAX_HEADER_BYTES:
+                elif len(value) > _MAX_HEADER_BYTES or _param_hazard(value):
                     value = _reduced_structure_header(value)
         return super().header_fetch_parse(name, value)
 
@@ -882,7 +900,7 @@ def _filename_of(part) -> Optional[str]:
         probe = Message()                                  # compat32: no header parsing that replaces bytes
         for header in ("content-disposition", "content-type"):
             raw = _raw_header(part, header)
-            if raw is not None and len(raw) <= _MAX_HEADER_BYTES:   # an absurd header: no name (parsing is quadratic)
+            if raw is not None and len(raw) <= _MAX_HEADER_BYTES and not _param_hazard(raw):   # absurd/hazardous: no name
                 probe[header] = raw
         for header, key in (("content-disposition", "filename"), ("content-type", "name")):
             for k, v in probe.get_params(header=header) or []:
