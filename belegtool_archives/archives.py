@@ -931,6 +931,10 @@ def _fail_reason(e: BaseException) -> str:
 _UNSAFE_NAME_CHARS = "\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff"
 
 
+_MAX_SUBJECT_CHARS = 200
+_MAX_DATE_CHARS = 64
+
+
 def _plain_name(text: str, limit: int = 120) -> str:
     """A subject as a folder/file name: no separators, control or bidi characters."""
     text = re.sub("[" + _UNSAFE_NAME_CHARS + "/\\\\:]+", " ", text or "").strip()
@@ -944,10 +948,10 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
     budget = _budget_for(_budget, convert_member)
 
     def _build_base_name(subject: Optional[str], date) -> str:
-        subject = re.sub("[" + _UNSAFE_NAME_CHARS + "]+", " ", subject or "").replace("\\", "-").strip() or "E-Mail"
+        subject = re.sub("[" + _UNSAFE_NAME_CHARS + "]+", " ", subject or "").replace("\\", "-").strip()[:_MAX_SUBJECT_CHARS].strip() or "E-Mail"
         if hasattr(date, 'strftime'):
             date = date.strftime("%Y-%m-%d")
-        date = str(date or "").strip()
+        date = re.sub("[" + _UNSAFE_NAME_CHARS + "]+", " ", str(date or "")).strip()[:_MAX_DATE_CHARS].strip()
         return f"{subject} {date}".strip().replace(":", "-").replace("/", "-")
 
     def _convert_mail_body(content: Union[str, bytes], filename: str) -> Dict[str, Any]:
@@ -1121,7 +1125,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             # A forwarded mail ("als Anhang weiterleiten"): its body AND attachments go into a folder, like
             # every nested container (#12) — walk() would otherwise flatten its attachments to this level
             # and drop its body.
-            if part.get_content_type() == "message/rfc822":
+            if part.get_content_type() in ("message/rfc822", "message/global"):     # RFC 6532: rfc822 with UTF-8 headers
                 payload = part.get_payload()
                 inner = payload[0] if isinstance(payload, list) and payload else None
                 cte = _clean_cte(_raw_header(part, "content-transfer-encoding") or "").lower()
@@ -1170,6 +1174,10 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 content = part.get_payload(decode=True)
                 if content:
                     _add_bytes(content, fname)
+                elif maintype == "message":                # delivery-status / partial / external-body ...: a list payload
+                    skip.update(id(p) for p in part.walk())
+                    budget.take_member()
+                    out.append(_not_importable(fname, reason="Nachrichtenteil nicht unterstützt"))
             elif maintype == "image":
                 cid = (_raw_header(part, "content-id") or "").strip("<>")
                 if "inline" in disp or cid:
