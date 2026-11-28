@@ -102,7 +102,7 @@ def test_cfb_msg_with_from_marker_routes_to_the_msg_parser():
 
 def test_invalid_msg_error_carries_its_cause():
     try:
-        archives.extract_email_to_structure(b"\x00\x01\x02 weder eml noch msg")
+        archives.extract_email_to_structure(bytes.fromhex("D0CF11E0A1B11AE1") + b"\0" * 600)   # a real CFB failure
         raise AssertionError("ungültige MSG wurde nicht abgelehnt")
     except ValueError as e:
         assert e.__cause__ is not None, "Ursache (from e) fehlt"

@@ -466,6 +466,9 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 headers += 1
                 counts = m.isfile() or m.islnk() or m.issym()   # links become a visible placeholder below
                 if headers > max_headers or (counts and len(file_members) >= budget.max_members):
+                    if headers > max_headers:
+                        raise ValueError(f"TAR-Archiv enthält zu viele Einträge (mehr als {max_headers} Kopfblöcke "
+                                         f"insgesamt, Verzeichnisse und Verknüpfungen eingeschlossen).")
                     raise ValueError(f"TAR-Archiv enthält zu viele Einträge (> {budget.max_members}).")
                 if counts:
                     file_members.append(m)
@@ -665,9 +668,14 @@ def _fail_reason(e: BaseException) -> str:
     return str(e) or e.__class__.__name__
 
 
+# Control characters (C0/C1), zero-width and bidirectional formatting characters: invisible, and a right-to-left
+# override turns "gnp.exe" into "exe.png" in a file list.
+_UNSAFE_NAME_CHARS = "\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff"
+
+
 def _plain_name(text: str, limit: int = 120) -> str:
-    """A subject as a folder/file name: no separators or control characters."""
-    text = re.sub(r"[\x00-\x1f\x7f/\\:]+", " ", text or "").strip()
+    """A subject as a folder/file name: no separators, control or bidi characters."""
+    text = re.sub("[" + _UNSAFE_NAME_CHARS + "/\\\\:]+", " ", text or "").strip()
     return text[:limit].strip()
 
 
@@ -678,7 +686,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
     budget = _budget_for(_budget, convert_member)
 
     def _build_base_name(subject: Optional[str], date) -> str:
-        subject = (subject or "E-Mail").strip()
+        subject = re.sub("[" + _UNSAFE_NAME_CHARS + "]+", " ", subject or "").replace("\\", "-").strip() or "E-Mail"
         if hasattr(date, 'strftime'):
             date = date.strftime("%Y-%m-%d")
         date = str(date or "").strip()
@@ -941,8 +949,14 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
     is_cfb = data.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
 
     # .eml: everything that is not a CFB container and starts like a mail (header names are case-insensitive).
+    # (``is_cfb`` is redundant for the regex - 0xD0 can never match it - and kept as the explicit rule: a CFB
+    # container is NEVER read as a mail, whatever its bytes contain.)
     if not is_cfb and _HEADER_LIKE.match(data[:8192]):
         result.extend(_eml_from_bytes(data))
+
+    # Neither a CFB container nor header-like: say so instead of blaming a ".msg" nobody claimed to have.
+    elif not is_cfb:
+        raise ValueError("Keine gültige E-Mail oder MSG-Datei")
 
     # .msg
     else:
