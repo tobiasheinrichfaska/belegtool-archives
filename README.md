@@ -32,14 +32,23 @@ tree = extract_zip_to_structure(data, convert_member=convert_member)
 Without `convert_member` only `.pdf` members pass through; every other member degrades to a folder node
 `"<name> – nicht importierbar (<reason>)"`.
 
-## Limits (all hard, all degrade visibly instead of aborting the import)
+## Limits (all hard; every one reports a reason)
+
+Two kinds of reaction, never a silent loss: a member (or nested container) that exceeds a limit **degrades** to a
+`<name> – nicht importierbar (<reason>)` leaf and the import goes on; a **top-level** container that exceeds the member count or
+the declared size is **refused whole** with a `ValueError` whose German message the host shows (the safe choice for a hostile
+archive: nothing partial is half-imported). Both are listed in the table.
 
 | Where | Limit | Behaviour |
 |---|---|---|
-| all containers | `limits.BOMB_CAP_BYTES` = 500 MB decoded, `limits.BOMB_CAP_ENTRIES` = 500 members, one shared budget across all nesting levels | the member that exceeds it (and every later one) degrades to `nicht importierbar (Limit überschritten)` |
+| nested containers | `limits.BOMB_CAP_BYTES` = 500 MB decoded, `limits.BOMB_CAP_ENTRIES` = 500 members, one shared budget across all nesting levels | the member that exceeds it (and every later one) degrades to `nicht importierbar (Limit überschritten)` |
+| top-level zip / tar | the same 500 members / 500 MB, checked on the container's own member list and declared sizes before anything is read; a stream that inflates past the cap while it is read counts too | the whole container is refused: `ValueError` (`ZIP-Archiv enthält zu viele Einträge`, `ZIP-Archiv würde unkomprimiert … MB belegen`, the tar equivalents, `… überschreitet beim Entpacken das Limit von 500 MB`). A mail's own parts degrade instead (`Weitere Teile – nicht importierbar`) |
 | nesting | `_ARCHIVE_MAX_DEPTH` = 10, total folder depth `_MAX_TOTAL_FOLDER_DEPTH` = 120 | `zu tief verschachtelt` |
 | tar | `_MAX_TAR_HEADERS` = 20 000 headers (files, directories, links) per container; at most `BOMB_CAP_ENTRIES` file members | more: the container is refused (`TAR-Archiv enthält zu viele Einträge`); a damaged header ends the listing with a `Weitere Einträge - nicht importierbar (Archiv beschädigt)` placeholder; links become `Verknüpfung` placeholders |
 | zip | only stored/deflate members | other methods: `nicht unterstütztes Komprimierverfahren` |
+| mail structure | a multipart whose boundary the strict parse cannot use (`boundary="B" charset=utf-8`, an unterminated quote, `boundary=B"`, RFC 2231 `boundary*0=`, a gateway-wrapped header) is repaired after the parse: candidate boundaries come from the raw header (first 64 `boundary` words, 16 candidates, 200 characters each) and count only if the body really has a `--B` line, else a boundary that opens AND closes the body is sniffed; at most 4 repair passes (one nesting level each) | a multipart that stays unsplit gives `Anhänge – nicht importierbar (MIME-Struktur nicht lesbar …)`; an encoded `message/rfc822` that cannot be decoded gives `kodierte E-Mail nicht lesbar`; a named `message/delivery-status` / `partial` / `external-body` part gives `Nachrichtenteil nicht unterstützt` (`message/global` is a forwarded mail like `rfc822`) |
+| mail parameter headers | a Content-Type / Content-Disposition above 256 characters with more than 32 semicolons inside quotes (real values: 0-2) is treated like an oversized one: CPython <= 3.12 parses such a value in quadratic time | reduced to type and boundary; no file name is read out of it |
+| mail names | the subject is cut at 200 characters and the date at 64; control, bidi and zero-width characters (C0, C1, U+200B-U+200F, U+202A-U+202E, U+2060-U+2069, U+FEFF) become blanks; a `.msg` subject above `MAX_NAME_BYTES` counts as no subject | `E-Mail` |
 | mail headers | `_MAX_HEADER_BYTES` = 16 KB per header (exactly 16 KB is kept, one byte more is not) | an oversized Subject/Date/... is dropped (Subject becomes "E-Mail"); the structural headers Content-Type, Content-Disposition, Content-Transfer-Encoding and MIME-Version are not dropped but reduced to type, boundary and token (the multipart structure survives); no file name is read out of a header above the cap |
 | `.msg` bodies | `MAX_BODY_BYTES` = 64 MiB per stream; `MAX_PROPS_BYTES` 2 MiB, `MAX_ATTACH_PROPS_BYTES` 1 MiB, `MAX_NAME_BYTES` 64 KiB | `zu groß` |
 | `.msg` per file | `MAX_READ_BYTES` = 64 MiB read in total (bodies, properties and names; the same stream twice counts twice; attachment payloads are charged by the importer's byte budget instead) | `zu groß` |
