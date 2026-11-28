@@ -18,6 +18,7 @@ import html as _html
 import io
 import logging
 import struct
+import zlib
 from typing import Iterator, List, Optional, Tuple
 
 try:  # optional extra "msg": without it .msg degrades to "nicht importierbar"
@@ -53,6 +54,9 @@ MAX_RTF_RAW_BYTES = 8 * 1024 * 1024
 MAX_RTF_TOTAL_BYTES = 16 * 1024 * 1024
 #: ... and the de-encapsulation pass (0.2-0.5 s per MB) only runs up to this size; larger RTF is handed over as .rtf.
 MAX_DEENCAP_BYTES = 4 * 1024 * 1024
+# Bytes of bodies, properties and names read per FILE (attachment payloads are charged by the importer's own budget).
+# Embedded messages may share sector chains in a hostile CFB, so every read counts, the same stream twice counts twice.
+MAX_READ_BYTES = 64 * 1024 * 1024
 
 _UNSENT = 0x8                      # PidTagMessageFlags MSGFLAG_UNSENT
 _STORE_UNICODE_OK = 0x00040000     # PidTagStoreSupportMask
@@ -86,6 +90,21 @@ def _codec_for(codepage: int) -> str:
         return "latin-1"
 
 
+_ZEROS = bytes(1 << 20)
+
+
+def _rtf_crc(src: bytes) -> int:
+    """MS-OXRTFCP CRC: CRC-32 with initial value 0 and no final inversion — equal to ``compressed_rtf.crc32.crc32``
+    but computed by zlib (4 MiB: 3 ms instead of 0.7 s in pure Python, audit r3 R3-3). CRC-32 is affine in its
+    initial value, so ``F(0, d) = zlib.crc32(d) ^ zlib.crc32(zeros(len(d)))`` (the zero run is fed in 1 MiB chunks,
+    no ``len(d)``-sized temporary)."""
+    zeros = 0
+    for _ in range(len(src) >> 20):
+        zeros = zlib.crc32(_ZEROS, zeros)
+    zeros = zlib.crc32(_ZEROS[:len(src) & 0xFFFFF], zeros)
+    return zlib.crc32(src) ^ zeros
+
+
 def decompress_rtf(data: bytes, max_raw: int) -> bytes:
     """Decompress a compressed-RTF container (MS-OXRTFCP) — LZFu or stored (MELA).
 
@@ -99,7 +118,6 @@ def decompress_rtf(data: bytes, max_raw: int) -> bytes:
 def _decode_rtf(data: bytes, max_raw: int, produced: list) -> bytes:
     """:func:`decompress_rtf`; ``produced[0]`` receives the number of bytes decoded, also when it raises (the caller
     charges the work that was done to its budget)."""
-    from compressed_rtf.crc32 import crc32
     from compressed_rtf.compressed_rtf import INIT_DICT
     if len(data) < 16:
         raise MsgError("RTF-Container zu kurz")
@@ -116,7 +134,7 @@ def _decode_rtf(data: bytes, max_raw: int, produced: list) -> bytes:
         return bytes(src[:raw_size])
     if kind != b"LZFu":
         raise MsgError("unbekannte RTF-Komprimierung")
-    if crc32(src) != crc:
+    if _rtf_crc(src) != crc:
         raise MsgError("RTF-Prüfsumme ungültig")
     window = bytearray(INIT_DICT) + b" " * (4096 - len(INIT_DICT))
     write = len(INIT_DICT)
@@ -224,7 +242,7 @@ class MsgAttachment:
 
     def read(self, cap: Optional[int] = None) -> bytes:
         """Bytes of a ``data`` attachment; raises :class:`MsgTooLarge` (without loading) above ``cap``."""
-        return self._owner._stream_path(self._path + ["__substg1.0_37010102"], cap=cap)
+        return self._owner._stream_path(self._path + ["__substg1.0_37010102"], cap=cap, charge=False)
 
     def message(self) -> "MsgMessage":
         """The embedded message of an ``embedded`` attachment (a view on its sub-storage, no copy)."""
@@ -242,18 +260,24 @@ class MsgMessage:
         self._cache = {}
         # One decompressed-RTF budget per FILE: embedded messages draw from their parent's.
         self._rtf_left = [MAX_RTF_TOTAL_BYTES] if parent is None else parent._rtf_left
+        self._read_left = [MAX_READ_BYTES] if parent is None else parent._read_left
         header = 32 if parent is None else 24
         self._props = _parse_props(self._stream_path(prefix + ["__properties_version1.0"], cap=MAX_PROPS_BYTES), header)
         if not self._props and not ole.exists(prefix + ["__properties_version1.0"]):
             raise MsgError("keine Nachrichten-Eigenschaften (kein Outlook-.msg)")
 
     # -- low level ---------------------------------------------------------------------------------------------------
-    def _stream_path(self, path: List[str], cap: Optional[int]) -> Optional[bytes]:
+    def _stream_path(self, path: List[str], cap: Optional[int], charge: bool = True) -> Optional[bytes]:
         ole = self._ole
         if not ole.exists(path) or ole.get_type(path) != olefile.STGTY_STREAM:
             return None
-        if cap is not None and ole.get_size(path) > cap:
+        size = ole.get_size(path)
+        if cap is not None and size > cap:
             raise MsgTooLarge("Stream größer als erlaubt")
+        if charge:
+            if size > self._read_left[0]:
+                raise MsgTooLarge("Lese-Budget der Datei erschöpft")
+            self._read_left[0] -= size
         return ole.openstream(path).read()
 
     def _stream(self, name: str, cap: Optional[int] = -1) -> Optional[bytes]:
