@@ -3,8 +3,6 @@
 """Audit r4 R4-3 / R4-5c: ``olefile.listdir`` walks the WHOLE directory; ``attachments()`` called it once per message, so
 N embedded messages in a file of M storages cost N x M (300 + 40 000: 5.7 s). The directory is walked once per file. And a
 ``.msg`` subject is read with the 64 KiB name cap, not the 64 MiB body cap (a 3 MB subject became a 3 000 005-character name)."""
-import pytest
-
 from belegtool_archives import archives, msg_reader
 from mail_support import Rec, flat, PDF
 from msg_fixture import cfb, message_tree, msg

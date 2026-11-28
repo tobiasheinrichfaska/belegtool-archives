@@ -256,7 +256,6 @@ class MsgMessage:
         self._ole = ole
         self._prefix = prefix
         self._parent = parent
-        self._depth = 0 if parent is None else parent._depth + 1
         self._cache = {}
         # One decompressed-RTF budget per FILE: embedded messages draw from their parent's.
         self._attach_index = {} if parent is None else parent._attach_index      # one directory walk per FILE (r4 R4-3)
