@@ -464,13 +464,17 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             max_headers = max(_MAX_TAR_HEADERS, 40 * budget.max_members)
             for m in tf:
                 headers += 1
-                if headers > max_headers or (m.isfile() and len(file_members) >= budget.max_members):
+                counts = m.isfile() or m.islnk() or m.issym()   # links become a visible placeholder below
+                if headers > max_headers or (counts and len(file_members) >= budget.max_members):
                     raise ValueError(f"TAR-Archiv enthält zu viele Einträge (> {budget.max_members}).")
-                if m.isfile():
+                if counts:
                     file_members.append(m)
+            # tarfile ENDS the listing at a damaged header without an error; an intact archive has only NUL
+            # padding where the iteration stopped (a truncated one raised above).
+            damaged = bool(data[tf.offset:tf.offset + 512].strip(b"\0"))
 
             # Per-container cheap pre-checks against TAR-Bomben (declared sizes).
-            total_uncompressed = sum(m.size for m in file_members)
+            total_uncompressed = sum(m.size for m in file_members if m.isfile())
             if total_uncompressed > budget.max_bytes:
                 raise ValueError(
                     f"TAR-Archiv würde unkomprimiert {total_uncompressed // (1024*1024)} MB belegen "
@@ -486,6 +490,9 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     result.append(_not_importable("Weitere Einträge", reason="Limit überschritten"))
                     break
                 budget.take_member()
+                if not member.isfile():  # hard / symbolic link: no data of its own in the archive
+                    _insert_by_path(result, folders, _not_importable(base, reason="Verknüpfung"))
+                    continue
                 if budget.bytes_remaining <= 0:  # spent budget degrades, never aborts
                     _insert_by_path(result, folders, _not_importable(base, reason="Limit überschritten"))
                     continue
@@ -508,6 +515,8 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     raise
                 except Exception as e:
                     _insert_by_path(result, folders, _not_importable(base, reason=str(e)))
+            if damaged:
+                result.append(_not_importable("Weitere Einträge", reason="Archiv beschädigt"))
     except tarfile.TarError as e:
         raise ValueError("Ungültiges TAR-Archiv") from e
 
