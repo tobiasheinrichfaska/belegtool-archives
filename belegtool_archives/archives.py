@@ -615,11 +615,32 @@ def _charset_candidates(label: Optional[str]) -> List[str]:
     return list(dict.fromkeys(out))
 
 
+# Labels that real mail puts on Windows-1252 text (browsers/WHATWG decode them as windows-1252 as well). A label that
+# cannot fail (latin-1) must not decide before UTF-8 and cp1252 have been tried: "€" / „…“ in a Windows mail labelled
+# iso-8859-1 would otherwise arrive as the C1 controls U+0080 / U+0084 / U+0093.
+_LATIN1_FAMILY = frozenset({"iso-8859-1", "iso8859-1", "iso_8859-1", "latin-1", "latin1", "l1", "cp819", "ibm819",
+                            "us-ascii", "ascii", "ansi_x3.4-1968"})
+_BOMS = ((b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"), (b"\xef\xbb\xbf", "utf-8-sig"),
+         (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"))
+
+
 def _decode_text(raw: bytes, label: Optional[str]) -> str:
     """Decode mail text whose charset label may be wrong, unknown or oddly spelled. NEVER raises and NEVER
-    replaces: a STRICT ladder — the label (and its aliases), UTF-8, cp1252, latin-1 (cannot fail). A mislabelled
-    "us-ascii"/"utf-8" over latin-1 bytes is the common real-world case; ``errors="replace"`` turned it into U+FFFD."""
-    for codec in _charset_candidates(label) + ["utf-8", "cp1252"]:
+    replaces: a STRICT ladder — a byte-order mark first (UTF-16/32 text labelled "utf-8" or not at all), then the
+    label (and its aliases), UTF-8, cp1252, latin-1 (cannot fail). For a latin-1/ASCII-family label the order is
+    UTF-8, cp1252, latin-1: a mislabelled "us-ascii"/"iso-8859-1" over UTF-8 or Windows-1252 bytes is the common
+    real-world case; ``errors="replace"`` turned it into U+FFFD, a trusted latin-1 label into C1 controls. (cp1252
+    leaves 0x81/0x8D/0x8F/0x90/0x9D undefined: such bytes fall through to latin-1 like before.)"""
+    for bom, codec in _BOMS:
+        if raw.startswith(bom):
+            try:
+                return raw.decode(codec)
+            except UnicodeError:
+                break
+    candidates = _charset_candidates(label)
+    if candidates and candidates[0] in _LATIN1_FAMILY:
+        candidates = ["utf-8", "cp1252"]
+    for codec in candidates + ["utf-8", "cp1252"]:
         try:
             return raw.decode(codec)
         except (LookupError, UnicodeError, ValueError):
