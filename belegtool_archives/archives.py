@@ -42,8 +42,14 @@ def _default_convert_member(content: bytes, name: str) -> io.BytesIO:
 
 
 def _convert(budget: "_Budget", content: bytes, name: str) -> io.BytesIO:
+    """Run the (injected) converter and validate its result — in ONE place, so every path
+    (zip, tar, mail body, mail attachment, .msg) refuses a non-PDF result with the same reason."""
     out = (budget.convert_member or _default_convert_member)(content, name)
-    return out if isinstance(out, io.BytesIO) else io.BytesIO(out)
+    out = out if isinstance(out, io.BytesIO) else io.BytesIO(out)
+    # Look at the head only: getvalue() would copy the whole (possibly huge) PDF.
+    if not bytes(out.getbuffer()[:1024]).lstrip().startswith(b"%PDF"):
+        raise ValueError("PDF-Inhalt ungültig")
+    return out
 
 
 def _not_importable(name: str, reason: str = "") -> Dict[str, Any]:
@@ -178,10 +184,7 @@ def _member_result(content: bytes, name: str, depth: int, budget: "_Budget",
     if _is_nestable(name):
         return _extract_nested(content, name, depth, budget, folder_depth)
     try:
-        data = _convert(budget, content, name)
-        if not data.getvalue().strip().startswith(b"%PDF"):
-            raise ValueError("PDF-Inhalt ungültig")
-        return {"name": name, "content": data}
+        return {"name": name, "content": _convert(budget, content, name)}
     except Exception as e:
         # Show the WHY (workspace rule: errors reach the user with their reason) —
         # the mail-attachment path already does; zip/tar members must too.
@@ -490,6 +493,73 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
     return result
 
 
+# --- e-mail text decoding ---------------------------------------------------------------------------------------------
+# Charset labels seen in real mail that Python's codec registry does not know under that spelling.
+_CHARSET_ALIASES = {
+    "iso-8859-8-i": "iso-8859-8", "iso-8859-6-i": "iso-8859-6", "iso-8859-8-e": "iso-8859-8",
+    "x-sjis": "shift_jis", "x-mac-roman": "mac_roman", "x-macroman": "mac_roman",
+    "x-euc-jp": "euc_jp", "x-gbk": "gbk", "x-big5": "big5", "ks_c_5601-1987": "cp949",
+    "utf8": "utf-8", "us-ascii": "ascii", "ansi_x3.4-1968": "ascii",
+}
+_NO_CHARSET_GUESS = re.compile(r"^(?:unknown|default|x-unknown|unknown-8bit|x-user-defined|3d-ascii)$")
+
+
+def _charset_candidates(label: Optional[str]) -> List[str]:
+    """Codec names to try for a (possibly odd) charset label, best guess first."""
+    name = (label or "").strip().strip("\"'").lower()
+    if not name or _NO_CHARSET_GUESS.match(name):
+        return []
+    out = [name]
+    if name in _CHARSET_ALIASES:
+        out.append(_CHARSET_ALIASES[name])
+    bare = name[2:] if name.startswith("x-") else name
+    bare = re.sub(r"^(cp|windows|ibm)-(\d+)$", r"\1\2", bare)       # cp-1252 -> cp1252
+    out.append(_CHARSET_ALIASES.get(bare, bare))
+    return list(dict.fromkeys(out))
+
+
+def _decode_text(raw: bytes, label: Optional[str]) -> str:
+    """Decode a mail body with a charset label that may be unknown or oddly spelled. NEVER raises:
+    the label (and its aliases) first, else UTF-8, else latin-1 (which cannot fail)."""
+    for codec in _charset_candidates(label):
+        try:
+            return raw.decode(codec, "replace")
+        except (LookupError, UnicodeError, ValueError):
+            continue
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
+
+
+def _text_of(part) -> str:
+    """Text of a ``text/*`` mail part; an unknown charset must not cost the whole mail (the
+    attachments — the invoices — would be lost with it)."""
+    try:
+        content = part.get_content()
+        if isinstance(content, str):
+            return content
+    except (LookupError, UnicodeError, ValueError, TypeError):
+        pass
+    return _decode_text(part.get_payload(decode=True) or b"", part.get_content_charset())
+
+
+# A mail starts with a header field ("Name:" — RFC 5322 field-name characters, any case) or an mbox "From " line.
+_HEADER_LIKE = re.compile(rb"\A(?:\xef\xbb\xbf)?\s*(?:[!-9;-~]+:|From )")
+
+
+def _fail_reason(e: BaseException) -> str:
+    if isinstance(e, RecursionError):
+        return "zu tief verschachtelt"
+    return str(e) or e.__class__.__name__
+
+
+def _plain_name(text: str, limit: int = 120) -> str:
+    """A subject as a folder/file name: no separators or control characters."""
+    text = re.sub(r"[\x00-\x1f\x7f/\\:]+", " ", text or "").strip()
+    return text[:limit].strip()
+
+
 def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                                _depth: int = 0, _budget: Optional["_Budget"] = None,
                                _folder_depth: int = 0,
@@ -510,8 +580,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             elif not isinstance(content, bytes):
                 content = str(content).encode("utf-8")
             return {"name": filename, "content": _convert(budget, content, filename)}
-        except Exception:
-            return _not_importable(filename)
+        except Exception as e:
+            return _not_importable(filename, reason=_fail_reason(e))
 
     def _member_for_attachment(content: bytes, name: str, depth: int = _depth,
                                folder_depth: int = _folder_depth) -> Dict[str, Any]:
@@ -590,6 +660,142 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             return _not_importable(fname, reason=str(e) or "Nachricht nicht lesbar")
         return {"name": fname, "children": children}
 
+    def _eml_children(data: bytes) -> List[Dict[str, Any]]:
+        """Body + attachments of one RFC 822 message. Every stage fails on its own: a broken body, an odd
+        charset or one bad part never costs the other parts (the invoices are usually attachments)."""
+        out: List[Dict[str, Any]] = []
+        try:
+            msg = BytesParser(policy=policy.default).parsebytes(data)
+        except Exception as e:
+            logger.exception("[extract_email_to_structure] Ausnahme beim Parsen der EML:")
+            return [_not_importable("Unbekannte E-Mail", reason=_fail_reason(e))]
+
+        # Kein From/Subject ins Log (PII) — nur dass das Parsing lief.
+        logger.debug("EML-Parsing abgeschlossen")
+        try:
+            base_name = _build_base_name(msg["subject"], msg["date"])
+        except Exception:
+            base_name = "E-Mail"
+
+        # Body extrahieren
+        try:
+            body_part = msg.get_body(preferencelist=("html", "plain", "rtf"))
+        except Exception:
+            body_part = None
+        if not body_part:
+            logger.warning("Kein Body gefunden")
+        content_type = body_part.get_content_type() if body_part else "text/plain"
+        extension = {
+            "text/html": ".html",
+            "text/plain": ".txt",
+            "text/rtf": ".rtf"
+        }.get(content_type, ".txt")
+        file_name = f"{base_name}{extension}"
+        try:
+            body_content = _text_of(body_part) if body_part else ""
+        except Exception as e:
+            out.append(_not_importable(file_name, reason=_fail_reason(e)))
+        else:
+            # Nur Struktur protokollieren, nie den Mail-Inhalt (PII).
+            logger.debug("Body-Länge: %d Zeichen", len(body_content))
+            # Bomb budget (shared): the body counts as a member + against the byte cap
+            # (an oversized body alone can be a DoS). Check the member cap FIRST —
+            # like zip/tar/attachments — so nested mails can't overshoot it.
+            body_bytes = body_content.encode("utf-8", "replace")
+            if not budget.can_take_member():
+                out.append(_not_importable(file_name, reason="Limit überschritten"))
+            else:
+                budget.take_member()
+                if not budget.would_exceed(len(body_bytes)):
+                    budget.take_bytes(len(body_bytes))
+                    out.append(_convert_mail_body(body_content, file_name))
+                else:
+                    out.append(_not_importable(file_name, reason="zu groß"))
+
+        skip = set()  # ids of the parts of an attached message: they belong to ITS folder, not to this level
+
+        def _add_bytes(content: bytes, name: str) -> None:
+            budget.take_member()
+            # Refuse before converting: an oversized part must not push the
+            # running total past the cap (mirrors the zip/tar early-abort).
+            if budget.would_exceed(len(content)):
+                out.append(_not_importable(name, reason="zu groß"))
+            else:
+                budget.take_bytes(len(content))
+                out.append(_member_for_attachment(content, name))
+
+        def _one_part(part) -> None:
+            disp = (part.get("Content-Disposition") or "").lower()
+            fname = part.get_filename()
+            maintype = part.get_content_maintype()
+
+            # A forwarded mail ("als Anhang weiterleiten"): its body AND attachments go into a folder, like
+            # every nested container (#12) — walk() would otherwise flatten its attachments to this level
+            # and drop its body.
+            if part.get_content_type() == "message/rfc822":
+                payload = part.get_payload()
+                inner = payload[0] if isinstance(payload, list) and payload else None
+                if inner is not None:
+                    skip.update(id(p) for p in inner.walk())
+                    if fname:
+                        name = fname if _is_nestable(fname) else fname + ".eml"
+                    else:
+                        try:
+                            subject = _plain_name(str(inner["subject"] or ""))
+                        except Exception:
+                            subject = ""
+                        name = (subject or "Weitergeleitete E-Mail") + ".eml"
+                    try:
+                        raw_inner = inner.as_bytes(policy=policy.SMTP)
+                    except Exception:
+                        raw_inner = inner.as_bytes()
+                    _add_bytes(raw_inner, name)
+                    return
+
+            if "attachment" in disp or (fname and "inline" not in disp):
+                if not fname or "." not in fname:
+                    _ctype_ext = {
+                        "application/pdf": ".pdf", "image/jpeg": ".jpg",
+                        "image/png": ".png", "image/tiff": ".tif",
+                        "application/msword": ".doc",
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+                        "application/zip": ".zip",
+                        "message/rfc822": ".eml",
+                        "text/plain": ".txt", "text/html": ".html",
+                    }.get(part.get_content_type(), "")
+                    fname = (fname or "Anhang") + _ctype_ext
+                content = part.get_payload(decode=True)
+                if content:
+                    _add_bytes(content, fname)
+            elif maintype == "image":
+                cid = (part.get("Content-ID") or "").strip("<>")
+                if "inline" in disp or cid:
+                    fname = fname or f"Bild_{cid or 'inline'}.png"
+                    content = part.get_payload(decode=True)
+                    if content:
+                        _add_bytes(content, fname)
+
+        # Anhänge + eingebettete Bilder — walk() durchläuft auch verschachtelte MIME-Strukturen
+        try:
+            for part in msg.walk():
+                if part.get_content_maintype() == "multipart" or part is body_part or id(part) in skip:
+                    continue
+                if not budget.can_take_member():
+                    out.append(_not_importable("Weitere Teile", reason="Limit überschritten"))
+                    break
+                try:
+                    _one_part(part)
+                except Exception as e:
+                    logger.warning("Mail-Teil nicht importierbar: %s", e)
+                    try:
+                        label = part.get_filename() or "Anhang"
+                    except Exception:
+                        label = "Anhang"
+                    out.append(_not_importable(label, reason=_fail_reason(e)))
+        except Exception as e:  # the MIME tree itself is unusable (e.g. absurd nesting)
+            out.append(_not_importable("Weitere Teile", reason=_fail_reason(e)))
+        return out
+
     result = []
 
     if isinstance(path_or_bytes, str):
@@ -606,104 +812,9 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
     # englischen Outlook-Antwort) — BytesParser erzeugt dann Müll statt der Mail.
     is_cfb = data.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
 
-    # .eml
-    if not is_cfb and (b"Content-Type:" in data or b"From:" in data):
-        try:
-            msg = BytesParser(policy=policy.default).parsebytes(data)
-
-            # Kein From/Subject ins Log (PII) — nur dass das Parsing lief.
-            logger.debug("EML-Parsing abgeschlossen")
-
-            base_name = _build_base_name(msg["subject"], msg["date"])
-
-            # Body extrahieren
-            logger.debug("Suche Mail-Body mit Priorität (html, plain, rtf)")
-            body_part = msg.get_body(preferencelist=("html", "plain", "rtf"))
-            if body_part:
-                logger.debug("Body gefunden: Content-Type = %s", body_part.get_content_type())
-            else:
-                logger.warning("Kein Body gefunden")
-
-            content_type = body_part.get_content_type() if body_part else "text/plain"
-            extension = {
-                "text/html": ".html",
-                "text/plain": ".txt",
-                "text/rtf": ".rtf"
-            }.get(content_type, ".txt")
-            body_content = body_part.get_content() if body_part else ""
-
-            # Nur Struktur protokollieren, nie den Mail-Inhalt (PII).
-            logger.debug("Body-Länge: %d Zeichen", len(body_content))
-
-            file_name = f"{base_name}{extension}"
-
-            logger.debug("Aufruf _convert_mail_body mit Datei: %s", file_name)
-
-            # Bomb budget (shared): the body counts as a member + against the byte cap
-            # (an oversized body alone can be a DoS). Check the member cap FIRST —
-            # like zip/tar/attachments — so nested mails can't overshoot it.
-            body_bytes = body_content.encode("utf-8") if isinstance(body_content, str) else (body_content or b"")
-            if not budget.can_take_member():
-                result.append(_not_importable(file_name, reason="Limit überschritten"))
-            else:
-                budget.take_member()
-                if not budget.would_exceed(len(body_bytes)):
-                    budget.take_bytes(len(body_bytes))
-                    result.append(_convert_mail_body(body_content, file_name))
-                else:
-                    result.append(_not_importable(file_name, reason="zu groß"))
-
-            # Anhänge + eingebettete Bilder — walk() durchläuft auch verschachtelte MIME-Strukturen
-            for part in msg.walk():
-                if part.get_content_maintype() == "multipart":
-                    continue
-                if part is body_part:
-                    continue
-                if not budget.can_take_member():
-                    result.append(_not_importable("Weitere Teile", reason="Limit überschritten"))
-                    break
-
-                disp = (part.get("Content-Disposition") or "").lower()
-                fname = part.get_filename()
-                maintype = part.get_content_maintype()
-
-                if "attachment" in disp or (fname and "inline" not in disp):
-                    if not fname or "." not in fname:
-                        _ctype_ext = {
-                            "application/pdf": ".pdf", "image/jpeg": ".jpg",
-                            "image/png": ".png", "image/tiff": ".tif",
-                            "application/msword": ".doc",
-                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
-                            "application/zip": ".zip",
-                            "message/rfc822": ".eml",
-                            "text/plain": ".txt", "text/html": ".html",
-                        }.get(part.get_content_type(), "")
-                        fname = (fname or "Anhang") + _ctype_ext
-                    content = part.get_payload(decode=True)
-                    if content:
-                        budget.take_member()
-                        # Refuse before converting: an oversized part must not push the
-                        # running total past the cap (mirrors the zip/tar early-abort).
-                        if budget.would_exceed(len(content)):
-                            result.append(_not_importable(fname, reason="zu groß"))
-                        else:
-                            budget.take_bytes(len(content))
-                            result.append(_member_for_attachment(content, fname))
-                elif maintype == "image":
-                    cid = (part.get("Content-ID") or "").strip("<>")
-                    if "inline" in disp or cid:
-                        fname = fname or f"Bild_{cid or 'inline'}.png"
-                        content = part.get_payload(decode=True)
-                        if content:
-                            budget.take_member()
-                            if budget.would_exceed(len(content)):
-                                result.append(_not_importable(fname, reason="zu groß"))
-                            else:
-                                budget.take_bytes(len(content))
-                                result.append(_member_for_attachment(content, fname))
-        except Exception:
-            logger.exception("[extract_email_to_structure] Ausnahme beim Parsen der EML:")
-            result.append(_not_importable("Unbekannte E-Mail"))
+    # .eml: everything that is not a CFB container and starts like a mail (header names are case-insensitive).
+    if not is_cfb and _HEADER_LIKE.match(data[:8192]):
+        result.extend(_eml_children(data))
 
     # .msg
     else:
