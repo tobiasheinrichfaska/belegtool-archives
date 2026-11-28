@@ -119,3 +119,15 @@ def test_r35_the_reduced_content_type_keeps_type_and_boundary(boundary):
 ])
 def test_r31_attachment_names_decode_as_before(headers, expected):
     assert expected in attachment_names(mail(headers)), expected
+
+
+def test_r31_a_text_attachment_before_the_body_is_not_taken_as_the_body():
+    """compat32 headers carry no parsed Content-Disposition: ``is_attachment`` must still tell an attached .txt from the body."""
+    data = (b"From: a@b\r\nSubject: s\r\nContent-Type: multipart/mixed; boundary=BB\r\n\r\n"
+            b"--BB\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=notes.txt\r\n\r\nATTACHED\r\n"
+            b"--BB\r\nContent-Type: text/plain\r\n\r\nTHE-BODY\r\n--BB--\r\n")
+    seen = {}
+    archives.extract_email_to_structure(data, convert_member=lambda c, n: (seen.__setitem__(n, c), io.BytesIO(PDF))[1])
+    assert "notes.txt" in seen and b"ATTACHED" in seen["notes.txt"], seen.keys()
+    body = [v for k, v in seen.items() if k != "notes.txt"]
+    assert body and b"THE-BODY" in body[0] and b"ATTACHED" not in body[0], seen

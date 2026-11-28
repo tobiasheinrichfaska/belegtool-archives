@@ -17,7 +17,8 @@ def _forward(cte: str, payload: bytes) -> bytes:
 
 
 @pytest.mark.parametrize("cte, encode", [("base64", base64.encodebytes), ("quoted-printable", quopri.encodestring),
-                                        ("BASE64", base64.encodebytes), ("7bit", lambda b: b)])
+                                        ("BASE64", base64.encodebytes), ("7bit", lambda b: b),
+                                        ("quoted-printable", lambda b: b)])        # readable structure, still a QP part
 def test_r34_an_encoded_rfc822_part_yields_the_same_tree_as_a_plain_forward(cte, encode):
     plain = Rec()
     plain_tree = archives.extract_email_to_structure(_forward("8bit", inner_mail()), convert_member=plain)
@@ -27,9 +28,12 @@ def test_r34_an_encoded_rfc822_part_yields_the_same_tree_as_a_plain_forward(cte,
     assert list(flat(tree)) == list(flat(plain_tree))
 
 
-def test_r34_the_encoded_inner_mail_is_not_walked_a_second_time_at_the_outer_level():
+@pytest.mark.parametrize("cte, encode", [("base64", base64.encodebytes), ("quoted-printable", lambda b: b)])
+def test_r34_the_encoded_inner_mail_is_not_walked_a_second_time_at_the_outer_level(cte, encode):
+    """A raw quoted-printable payload is parsed by the stdlib with its real structure (only the content is wrong): the
+    attachments of that misparsed sub-tree must not ALSO be imported at the outer level (a.pdf twice)."""
     rec = Rec()
-    archives.extract_email_to_structure(_forward("base64", base64.encodebytes(inner_mail())), convert_member=rec)
+    archives.extract_email_to_structure(_forward(cte, encode(inner_mail())), convert_member=rec)
     assert rec.names.count("a.pdf") == 1, rec.names
 
 

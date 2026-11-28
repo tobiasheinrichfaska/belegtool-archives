@@ -70,7 +70,8 @@ def test_m24_an_rtf_run_that_overshoots_the_cap_is_refused():                 # 
 def test_m36_an_oversized_attachment_property_table_is_ignored():             # M36
     tree = message_tree("R", "x", [{"name": "ref.pdf", "method": 7}])
     key = "__attach_version1.0_#00000000"
-    pad = [(0x0E210003, 0)] * (msg_reader.MAX_ATTACH_PROPS_BYTES // 16 + 100)
+    assert msg_reader.MAX_ATTACH_PROPS_BYTES == 1024 * 1024
+    pad = [(0x0E210003, 0)] * (1024 * 1024 // 16 + 100)       # fixed size: a raised cap must not make the test itself huge
     tree[key]["__properties_version1.0"] = _props([(0x37050003, 7)] + pad, 8)
     out = archives.extract_email_to_structure(cfb(tree), convert_member=Rec())
     names = [n["name"] for n in out]
