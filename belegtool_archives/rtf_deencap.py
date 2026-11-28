@@ -11,7 +11,8 @@ the plain text body or hands the RTF over as ``.rtf``).
 
 It is a *simplified* reading of the spec (htmltag groups + text outside ``\\htmlrtf`` runs): no mhtml tags, no
 nested-object handling. Hostile input is bounded: group nesting is capped, tokenizing is a single linear regex
-pass and output size never exceeds the input size.
+pass and the output stays within a small constant factor of the input (at most 4/3: the worst case is a
+``\\u1`` escape growing into ``&#1;``).
 """
 import codecs
 import re

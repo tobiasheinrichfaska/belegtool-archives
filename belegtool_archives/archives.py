@@ -87,7 +87,9 @@ _MAX_TOTAL_FOLDER_DEPTH = 120
 _MAX_TAR_HEADERS = 20_000
 
 # Member extensions that are themselves containers — recursed into, not converted.
-_NESTABLE_EXTS = {".zip", ".tar", ".tgz", ".eml", ".msg"}
+_ZIP_EXTS = (".zip",)
+_TAR_EXTS = (".tar", ".tgz", ".tar.gz", ".tbz2", ".tbz", ".tar.bz2", ".txz", ".tar.xz")
+_NESTABLE_EXTS = _ZIP_EXTS + _TAR_EXTS + (".eml", ".msg")
 
 
 class _ArchiveTooLarge(ValueError):
@@ -148,7 +150,8 @@ def _budget_for(budget: Optional["_Budget"], convert_member: Optional[ConvertMem
 
 
 def _is_nestable(name: str) -> bool:
-    return os.path.splitext(name or "")[1].lower() in _NESTABLE_EXTS
+    # endswith, not splitext: "x.tar.gz" has the extension ".gz", which on its own is no container.
+    return (name or "").lower().endswith(_NESTABLE_EXTS)
 
 
 def _extract_nested(content: bytes, name: str, depth: int, budget: "_Budget",
@@ -164,12 +167,12 @@ def _extract_nested(content: bytes, name: str, depth: int, budget: "_Budget",
     """
     if depth + 1 > budget.max_depth or folder_depth + 1 >= _MAX_TOTAL_FOLDER_DEPTH:
         return _not_importable(name, reason="zu tief verschachtelt")
-    ext = os.path.splitext(name)[1].lower()
+    lowered = name.lower()
     try:
-        if ext == ".zip":
+        if lowered.endswith(_ZIP_EXTS):
             children = extract_zip_to_structure(content, _depth=depth + 1, _budget=budget,
                                                 _folder_depth=folder_depth + 1)
-        elif ext in (".tar", ".tgz"):
+        elif lowered.endswith(_TAR_EXTS):  # the decompressor is chosen by magic bytes, not by name
             children = extract_tar_to_structure(content, _depth=depth + 1, _budget=budget,
                                                 _folder_depth=folder_depth + 1)
         else:  # .eml / .msg
@@ -377,6 +380,17 @@ def _inflate_one_stream(dec, buf: bytes, room: int):
             data = b""
 
 
+# A gz/bz2/xz tar is charged TWICE against the shared budget: once for the inflated stream and once for each member
+# read from it (audit AR-7: a 300 MB .tar.gz of one 300 MB PDF fails under the 500 MB limit). That is conservative on
+# purpose (the same double count applies to every nested container); only the wording must not hide it.
+_TAR_DOUBLE_CHARGE_HINT = " (ein komprimiertes TAR zählt doppelt: entpackt und je Eintrag)"
+
+
+def _tar_limit_message(budget: "_Budget", compressed: bool) -> str:
+    return (f"TAR-Archiv überschreitet beim Entpacken das Limit von {budget.max_bytes // (1024 * 1024)} MB"
+            + (_TAR_DOUBLE_CHARGE_HINT if compressed else "") + ".")
+
+
 def _inflate_tar_stream(data: bytes, budget: "_Budget") -> bytes:
     """A gz/bz2/xz-compressed tar stream, inflated bounded and CHARGED to the
     shared budget.
@@ -405,9 +419,7 @@ def _inflate_tar_stream(data: bytes, budget: "_Budget") -> bytes:
         out += part
         if len(out) > limit:
             budget.take_bytes(limit)  # charge the inflation work before failing
-            raise _ArchiveTooLarge(
-                f"TAR-Archiv überschreitet beim Entpacken das Limit von "
-                f"{budget.max_bytes // (1024 * 1024)} MB.")
+            raise _ArchiveTooLarge(_tar_limit_message(budget, True))
         if truncated:
             raise ValueError("Ungültiges TAR-Archiv (unvollständig komprimiert)")
         buf = dec.unused_data
@@ -433,6 +445,7 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
     else:
         data = path_or_bytes
 
+    compressed = _tar_decompressor_factory(data[:10]) is not None
     try:
         data = _inflate_tar_stream(data, budget)
     except _ArchiveTooLarge as e:
@@ -487,10 +500,7 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                         # Charge what was decoded BEFORE failing (parity with the zip
                         # loop): nested retries must not redo budget-sized work free.
                         budget.take_bytes(remaining)
-                        raise _ArchiveTooLarge(
-                            f"TAR-Archiv überschreitet beim Entpacken das Limit von "
-                            f"{budget.max_bytes // (1024 * 1024)} MB."
-                        )
+                        raise _ArchiveTooLarge(_tar_limit_message(budget, compressed))
                     budget.take_bytes(len(content))
                     _insert_by_path(result, folders, _member_result(
                         content, base, _depth, budget, _folder_depth + len(folders)))
