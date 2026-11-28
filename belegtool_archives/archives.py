@@ -514,6 +514,40 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
     return result
 
 
+# --- e-mail header caps -----------------------------------------------------------------------------------------------
+# The stdlib header parser is QUADRATIC in memory for a header made of many RFC 2047 encoded words (280 KB -> 2.7 GB,
+# 700 KB -> the host is OOM-killed) and CPU-quadratic for Content-Type parameters, the latter already while PARSING
+# (audit r2 R2-1). No real header is anywhere near 16 KB, so a larger one is read as empty and dropped after parsing.
+_MAX_HEADER_BYTES = 16 * 1024
+
+
+class _CappedPolicy(policy.EmailPolicy):
+    """``policy.default`` whose header parsing never sees a value above ``_MAX_HEADER_BYTES``."""
+
+    def header_fetch_parse(self, name, value):
+        if isinstance(value, str) and len(value) > _MAX_HEADER_BYTES:
+            value = ""
+        return super().header_fetch_parse(name, value)
+
+
+_MAIL_POLICY = _CappedPolicy()
+
+
+def _drop_oversized_headers(msg) -> None:
+    """Remove every header above the cap from ``msg`` and all its parts (``raw_items`` is the unparsed value, so the
+    check itself costs nothing). The part stays importable: a dropped Subject becomes "E-Mail", a dropped
+    Content-Type text/plain, a dropped Content-Disposition falls back to the ``name=`` of the Content-Type."""
+    for part in msg.walk():
+        for key in {k for k, v in part.raw_items() if isinstance(v, str) and len(v) > _MAX_HEADER_BYTES}:
+            del part[key]
+
+
+def _parse_mail(data: bytes):
+    msg = BytesParser(policy=_MAIL_POLICY).parsebytes(data)
+    _drop_oversized_headers(msg)
+    return msg
+
+
 # --- e-mail text decoding ---------------------------------------------------------------------------------------------
 # Charset labels seen in real mail that Python's codec registry does not know under that spelling.
 _CHARSET_ALIASES = {
@@ -686,7 +720,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         charset or one bad part never costs the other parts (the invoices are usually attachments)."""
         out: List[Dict[str, Any]] = []
         try:
-            msg = BytesParser(policy=policy.default).parsebytes(data)
+            msg = _parse_mail(data)
         except Exception as e:
             logger.exception("[extract_email_to_structure] Ausnahme beim Parsen der EML:")
             return [_not_importable("Unbekannte E-Mail", reason=_fail_reason(e))]
