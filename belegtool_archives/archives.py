@@ -774,15 +774,19 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             return _not_importable(fname, reason=str(e) or "Nachricht nicht lesbar")
         return {"name": fname, "children": children}
 
-    def _eml_children(data: bytes) -> List[Dict[str, Any]]:
-        """Body + attachments of one RFC 822 message. Every stage fails on its own: a broken body, an odd
-        charset or one bad part never costs the other parts (the invoices are usually attachments)."""
-        out: List[Dict[str, Any]] = []
+    def _eml_from_bytes(data: bytes) -> List[Dict[str, Any]]:
         try:
             msg = _parse_mail(data)
         except Exception as e:
             logger.exception("[extract_email_to_structure] Ausnahme beim Parsen der EML:")
             return [_not_importable("Unbekannte E-Mail", reason=_fail_reason(e))]
+        return _eml_children(msg, _depth, _folder_depth)
+
+    def _eml_children(msg, depth: int, folder_depth: int) -> List[Dict[str, Any]]:
+        """Body + attachments of one parsed RFC 822 message (the file itself or an attached forwarded mail, walked
+        in-process). Every stage fails on its own: a broken body, an odd charset or one bad part never costs the other
+        parts (the invoices are usually attachments)."""
+        out: List[Dict[str, Any]] = []
 
         # Kein From/Subject ins Log (PII) — nur dass das Parsing lief.
         logger.debug("EML-Parsing abgeschlossen")
@@ -841,7 +845,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 out.append(_not_importable(name, reason="zu groß"))
             else:
                 budget.take_bytes(len(content))
-                out.append(_member_for_attachment(content, name))
+                out.append(_member_for_attachment(content, name, depth, folder_depth))
 
         def _one_part(part) -> None:
             disp = (part.get("Content-Disposition") or "").lower()
@@ -864,11 +868,16 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                         except Exception:
                             subject = ""
                         name = (subject or "Weitergeleitete E-Mail") + ".eml"
-                    try:
-                        raw_inner = inner.as_bytes(policy=policy.SMTP)
-                    except Exception:
-                        raw_inner = inner.as_bytes()
-                    _add_bytes(raw_inner, name)
+                    # In-process: no re-serialisation (it altered binary/8bit attachments) and no double charge;
+                    # the container itself costs one member, only its decoded attachments cost bytes.
+                    budget.take_member()
+                    if depth + 1 > budget.max_depth or folder_depth + 1 >= _MAX_TOTAL_FOLDER_DEPTH:
+                        out.append(_not_importable(name, reason="zu tief verschachtelt"))
+                    else:
+                        try:
+                            out.append({"name": name, "children": _eml_children(inner, depth + 1, folder_depth + 1)})
+                        except Exception as e:
+                            out.append(_not_importable(name, reason=_fail_reason(e)))
                     return
 
             if "attachment" in disp or (fname and "inline" not in disp):
@@ -933,7 +942,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
 
     # .eml: everything that is not a CFB container and starts like a mail (header names are case-insensitive).
     if not is_cfb and _HEADER_LIKE.match(data[:8192]):
-        result.extend(_eml_children(data))
+        result.extend(_eml_from_bytes(data))
 
     # .msg
     else:
