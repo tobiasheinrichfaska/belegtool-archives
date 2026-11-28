@@ -32,11 +32,30 @@ tree = extract_zip_to_structure(data, convert_member=convert_member)
 Without `convert_member` only `.pdf` members pass through; every other member degrades to a folder node
 `"<name> – nicht importierbar (<reason>)"`.
 
+## Limits (all hard, all degrade visibly instead of aborting the import)
+
+| Where | Limit | Behaviour |
+|---|---|---|
+| all containers | `limits.BOMB_CAP_BYTES` = 500 MB decoded, `limits.BOMB_CAP_ENTRIES` = 500 members, one shared budget across all nesting levels | the member that exceeds it (and every later one) degrades to `nicht importierbar (Limit überschritten)` |
+| nesting | `_ARCHIVE_MAX_DEPTH` = 10, total folder depth `_MAX_TOTAL_FOLDER_DEPTH` = 120 | `zu tief verschachtelt` |
+| tar | `_MAX_TAR_HEADERS` = 20 000 headers (files, directories, links) per container; at most `BOMB_CAP_ENTRIES` file members | more: the container is refused (`TAR-Archiv enthält zu viele Einträge`); a damaged header ends the listing with a `Weitere Einträge - nicht importierbar (Archiv beschädigt)` placeholder; links become `Verknüpfung` placeholders |
+| zip | only stored/deflate members | other methods: `nicht unterstütztes Komprimierverfahren` |
+| mail headers | `_MAX_HEADER_BYTES` = 16 KB per header (exactly 16 KB is kept, one byte more is not) | an oversized Subject/Date/... is dropped (Subject becomes "E-Mail"); the structural headers Content-Type, Content-Disposition, Content-Transfer-Encoding and MIME-Version are not dropped but reduced to type, boundary and token (the multipart structure survives); no file name is read out of a header above the cap |
+| `.msg` bodies | `MAX_BODY_BYTES` = 64 MiB per stream; `MAX_PROPS_BYTES` 2 MiB, `MAX_ATTACH_PROPS_BYTES` 1 MiB, `MAX_NAME_BYTES` 64 KiB | `zu groß` |
+| `.msg` per file | `MAX_READ_BYTES` = 64 MiB read in total (bodies, properties and names; the same stream twice counts twice; attachment payloads are charged by the importer's byte budget instead) | `zu groß` |
+| `.msg` RTF | `MAX_RTF_BYTES` 4 MiB compressed, `MAX_RTF_RAW_BYTES` 8 MiB decompressed per body, `MAX_RTF_TOTAL_BYTES` 16 MiB over all messages of one file, `MAX_DEENCAP_BYTES` 4 MiB for the HTML de-encapsulation | larger RTF is handed over as a raw `.rtf` or degrades |
+
+Mail text is decoded with a strict ladder that never replaces characters: a byte-order mark first, then the charset label (and
+its aliases), UTF-8, cp1252, latin-1. A latin-1/ASCII-family label (`iso-8859-1`, `latin1`, `us-ascii`, ...) is tried as UTF-8, then
+cp1252, because Windows-1252 text under a latin-1 label is the commonest real mislabel; `iso-8859-15` is not part of that family.
+The same ladder decodes subjects, RFC 2047 words and RFC 2231 file names. A forwarded mail (`message/rfc822`) becomes a folder
+`<subject>.eml` with its own body and attachments.
+
 ## Install
 
 ```
 pip install .                      # from this directory
-pip install ".[msg]"               # + .msg support (extract-msg, GPLv3 - see below)
+pip install ".[msg]"               # + .msg support (olefile BSD-2, compressed-rtf MIT - see below)
 pip install "belegtool-archives @ git+https://github.com/tobiasheinrichfaska/belegtool-archives.git@v0.1.0"
 pip install -e .[dev] && pytest    # development
 ```
