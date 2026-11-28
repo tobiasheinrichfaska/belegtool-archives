@@ -685,6 +685,21 @@ def _header_text(part, name: str) -> Optional[str]:
     return None if raw is None else _decode_header_words(raw)
 
 
+def _decode_encoded_message(inner, cte: str):
+    """The mail inside a ``message/rfc822`` part that carries a base64/quoted-printable Content-Transfer-Encoding:
+    the stdlib parses the encoded text as if it were the mail (RFC 2046 forbids the combination, some gateways emit it:
+    audit r3 R3-4). Re-serialise without folding, decode, parse again (None when it is not decodable: the part is then
+    handled as an ordinary attachment)."""
+    import binascii
+    import quopri
+    try:
+        text = inner.as_bytes(policy=_MAIL_POLICY.clone(max_line_length=0))     # no re-folding of long lines
+        raw = binascii.a2b_base64(text) if cte == "base64" else quopri.decodestring(text)
+        return _parse_mail(raw)
+    except Exception:
+        return None
+
+
 def _filename_of(part) -> Optional[str]:
     """``Content-Disposition: filename`` else ``Content-Type: name`` (like ``get_filename``), RFC 2047 words and
     RFC 2231 values decoded with the strict ladder; an unknown charset keeps its letters."""
@@ -917,6 +932,11 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             if part.get_content_type() == "message/rfc822":
                 payload = part.get_payload()
                 inner = payload[0] if isinstance(payload, list) and payload else None
+                cte = (_raw_header(part, "content-transfer-encoding") or "").lower()
+                if inner is not None and cte in ("base64", "quoted-printable"):
+                    # RFC-illegal but sent by some gateways: the stdlib parsed the still-ENCODED text as a message.
+                    skip.update(id(p) for p in inner.walk())
+                    inner = _decode_encoded_message(inner, cte)
                 if inner is not None:
                     skip.update(id(p) for p in inner.walk())
                     if fname:
