@@ -659,6 +659,9 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         except msg_reader.MsgTooLarge:
             body = None
             out.append(_not_importable(base_name, reason="zu groß"))
+        except msg_reader.MsgError as e:       # e.g. a damaged RTF body: say why instead of an empty folder
+            body = None
+            out.append(_not_importable(base_name, reason=str(e)))
         if body:
             ext, body_bytes = body
             file_name = f"{base_name}{ext}"

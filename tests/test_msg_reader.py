@@ -184,7 +184,7 @@ def test_a_corrupt_rtf_container_falls_back_to_the_plain_text():
 
 def test_a_corrupt_rtf_container_without_plain_text_is_not_importable():
     shape, _ = run(msg("R", None, rtf=b"\x00" * 40))
-    assert shape == [("R – nicht importierbar", [])]
+    assert shape == [("R – nicht importierbar (RTF-Container beschädigt)", [])]   # with its reason (R2-2)
 
 
 def test_the_other_string_type_is_used_when_the_declared_one_is_missing():

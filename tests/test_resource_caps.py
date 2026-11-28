@@ -126,12 +126,23 @@ def test_lzfu_reader_matches_the_library_on_honest_streams():
 
 
 @pytest.mark.parametrize("declared", [0, 100])
-def test_a_lying_raw_size_cannot_make_the_reader_inflate(declared):
+def test_a_lying_raw_size_cannot_make_the_reader_inflate_past_the_cap(declared, monkeypatch):
     # The stream really expands to 128 * 4000 = 512 KB; the header claims less. compressed_rtf ignored raw_size and
-    # inflated everything (audit: 0.85 MB in -> 6.8 MB out in 1.5 s, ~5 s per hostile MB at the 32 MB cap).
-    data = msg("R", None, rtf=_lzfu_refs(4000, declared_raw=declared))
-    message = msg_reader.open_msg(data)
+    # inflated everything (audit: 0.85 MB in -> 6.8 MB out in 1.5 s, ~5 s per hostile MB at the 32 MB cap). The work
+    # is bounded by the ACTUAL output against the cap (r2: tolerant of the header, strict about the work).
+    monkeypatch.setattr(msg_reader, "MAX_RTF_RAW_BYTES", 10_000)
+    message = msg_reader.open_msg(msg("R", None, rtf=_lzfu_refs(4000, declared_raw=declared)))
     assert message.rtf_body is None
+    with pytest.raises(msg_reader.MsgTooLarge):
+        message.main_body()
+    assert message._rtf_left[0] < msg_reader.MAX_RTF_TOTAL_BYTES      # the work that was done is charged
+
+
+@pytest.mark.parametrize("declared", [0, 100])
+def test_a_lying_raw_size_under_the_cap_decodes_and_charges_the_actual_size(declared):
+    message = msg_reader.open_msg(msg("R", None, rtf=_lzfu_refs(4000, declared_raw=declared)))
+    assert len(message.rtf_body) == 16 + 4000 * 8 * 16
+    assert message._rtf_left[0] == msg_reader.MAX_RTF_TOTAL_BYTES - len(message.rtf_body)
 
 
 def test_raw_size_above_the_cap_is_refused_before_decompressing(monkeypatch):

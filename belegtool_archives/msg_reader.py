@@ -16,6 +16,7 @@ import datetime as _dt
 import codecs
 import html as _html
 import io
+import logging
 import struct
 from typing import Iterator, List, Optional, Tuple
 
@@ -29,6 +30,8 @@ except ImportError:  # pragma: no cover - exercised by test_msg_optional
     AVAILABLE = False
 
 from . import rtf_deencap
+
+logger = logging.getLogger("belegtool_archives")
 
 #: Largest single stream the reader loads without being told otherwise (bodies; the importer passes the
 #: remaining byte budget for attachments).
@@ -84,11 +87,18 @@ def _codec_for(codepage: int) -> str:
 
 
 def decompress_rtf(data: bytes, max_raw: int) -> bytes:
-    """Decompress a compressed-RTF container (MS-OXRTFCP) — LZFu or stored (MELA) — producing exactly the
-    header's ``raw_size`` bytes. Unlike ``compressed_rtf.decompress`` (which ignores ``raw_size`` and inflates
-    whatever the stream expands to) the declared size is checked against ``max_raw`` BEFORE any work and bounds
-    the output. Raises :class:`MsgTooLarge` above the cap, :class:`MsgError` for anything malformed (bad CRC,
-    short stream, size mismatch)."""
+    """Decompress a compressed-RTF container (MS-OXRTFCP) — LZFu or stored (MELA).
+
+    The header's ``raw_size`` is informational (every reader, ``compressed_rtf`` included, ignores it; a writer that is
+    off by a byte must not cost the body), so the WORK is bounded by the ACTUAL output instead: more than ``max_raw``
+    bytes raise :class:`MsgTooLarge` while decoding. A declared size above ``max_raw`` is refused up front without any
+    work. The CRC stays strict. Raises :class:`MsgError` for anything malformed (bad CRC, short container)."""
+    return _decode_rtf(data, max_raw, [0])
+
+
+def _decode_rtf(data: bytes, max_raw: int, produced: list) -> bytes:
+    """:func:`decompress_rtf`; ``produced[0]`` receives the number of bytes decoded, also when it raises (the caller
+    charges the work that was done to its budget)."""
     from compressed_rtf.crc32 import crc32
     from compressed_rtf.compressed_rtf import INIT_DICT
     if len(data) < 16:
@@ -102,6 +112,7 @@ def decompress_rtf(data: bytes, max_raw: int) -> bytes:
     if kind == b"MELA":
         if crc != 0 or len(src) < raw_size:
             raise MsgError("RTF-Container beschädigt")
+        produced[0] = raw_size
         return bytes(src[:raw_size])
     if kind != b"LZFu":
         raise MsgError("unbekannte RTF-Komprimierung")
@@ -111,38 +122,41 @@ def decompress_rtf(data: bytes, max_raw: int) -> bytes:
     write = len(INIT_DICT)
     out = bytearray()
     i, n = 0, len(src)
-    while i < n:
-        control = src[i]
-        i += 1
-        if len(out) > raw_size:                          # the stream expands beyond what its header declares
-            raise MsgError("RTF-Größe stimmt nicht mit dem Kopf überein")
-        for bit in range(8):
-            if i >= n:
-                break
-            if control >> bit & 1:
-                if i + 1 >= n:
-                    i = n
+    try:
+        while i < n:
+            control = src[i]
+            i += 1
+            if len(out) > max_raw:                       # the stream really expands beyond the cap: stop the work
+                raise MsgTooLarge("RTF-Text größer als erlaubt")
+            for bit in range(8):
+                if i >= n:
                     break
-                token = (src[i] << 8) | src[i + 1]
-                i += 2
-                offset, length = token >> 4, (token & 15) + 2
-                if offset == write:                      # end marker
-                    i = n
-                    break
-                for _ in range(length):
-                    ch = window[offset]
-                    offset = (offset + 1) & 4095
+                if control >> bit & 1:
+                    if i + 1 >= n:
+                        i = n
+                        break
+                    token = (src[i] << 8) | src[i + 1]
+                    i += 2
+                    offset, length = token >> 4, (token & 15) + 2
+                    if offset == write:                  # end marker
+                        i = n
+                        break
+                    for _ in range(length):
+                        ch = window[offset]
+                        offset = (offset + 1) & 4095
+                        out.append(ch)
+                        window[write] = ch
+                        write = (write + 1) & 4095
+                else:
+                    ch = src[i]
+                    i += 1
                     out.append(ch)
                     window[write] = ch
                     write = (write + 1) & 4095
-            else:
-                ch = src[i]
-                i += 1
-                out.append(ch)
-                window[write] = ch
-                write = (write + 1) & 4095
-    if len(out) != raw_size:                             # lying header (too small: stopped above) or truncated stream
-        raise MsgError("RTF-Größe stimmt nicht mit dem Kopf überein")
+        if len(out) > max_raw:
+            raise MsgTooLarge("RTF-Text größer als erlaubt")
+    finally:
+        produced[0] = len(out)
     return bytes(out)
 
 
@@ -305,19 +319,23 @@ class MsgMessage:
         size/budget limits (then :meth:`main_body` reports it as too large when nothing else is importable)."""
         if "rtf" not in self._cache:
             value = None
+            produced = [0]
             try:
                 raw = self._stream("__substg1.0_10090102", cap=MAX_RTF_BYTES)
                 if raw:
-                    if len(raw) >= 16:                # header raw_size is charged BEFORE any decoding
-                        declared = struct.unpack_from("<I", raw, 4)[0]
-                        if declared > self._rtf_left[0]:
-                            raise MsgTooLarge("RTF-Budget erschöpft")
-                        self._rtf_left[0] -= min(declared, MAX_RTF_RAW_BYTES)
-                    value = decompress_rtf(raw, MAX_RTF_RAW_BYTES)
+                    limit = min(MAX_RTF_RAW_BYTES, self._rtf_left[0])
+                    if limit <= 0:
+                        raise MsgTooLarge("RTF-Budget erschöpft")
+                    value = _decode_rtf(raw, limit, produced)
             except MsgTooLarge:
                 self._cache["rtf_limited"] = True
-            except Exception:                         # bad CRC / truncated container: body just absent
-                value = None
+            except Exception as e:                    # bad CRC / truncated container: the body is absent, with a reason
+                logger.warning("RTF-Text nicht lesbar: %s", e)
+                self._cache["rtf_error"] = str(e) or "unlesbar"
+            finally:
+                # Charge the ACTUAL work (also of a failed or refused decode), not the header's claim: otherwise the
+                # shared budget could be dodged by lying headers and each embedded message would redo the work.
+                self._rtf_left[0] -= produced[0]
             self._cache["rtf"] = value
         return self._cache["rtf"]
 
@@ -369,6 +387,9 @@ class MsgMessage:
             return ".rtf", self.rtf_body
         if self._cache.get("rtf_limited"):
             raise MsgTooLarge("RTF-Text größer als erlaubt")
+        if self._cache.get("rtf_error"):
+            detail = self._cache["rtf_error"]
+            raise MsgError(detail if "beschädigt" in detail else "RTF-Text beschädigt (%s)" % detail)
         return None
 
     def attachments(self) -> Iterator[MsgAttachment]:
