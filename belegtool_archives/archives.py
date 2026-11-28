@@ -552,14 +552,36 @@ def _reduced_structure_header(value: str) -> str:
     return head
 
 
+_CTE_TOKEN = re.compile(r'\A[\s"\']*([A-Za-z0-9][A-Za-z0-9_.-]*)')
+
+
+def _clean_cte(value: str) -> str:
+    """The encoding token of a Content-Transfer-Encoding value: ``base64;`` / ``base64 (comment)`` / ``"base64"`` /
+    ``base64 base64`` are all ``base64`` (``policy.default`` tokenised the header like this; compat32 compares the
+    whole string: audit r4 R4-1b). A value without a leading token is returned unchanged."""
+    found = _CTE_TOKEN.match(value)
+    return found.group(1) if found else value.strip()
+
+
 class _MailPolicy(policy.Compat32):
     """compat32 (plain-string headers: ``Message.get_content_type`` & co. split the string, linear; ``policy.default``
     re-ran the structured-header parser ~11x per part, 150 ms for a 15 KB header — audit r3 R3-1), with oversized
-    structural headers reduced at fetch time."""
+    structural headers reduced at fetch time, a tolerant Content-Transfer-Encoding and, for a
+    multipart whose boundary the strict parse could not use, the boundary found by ``_find_repairs`` (``repairs``
+    maps the RAW Content-Type value to its replacement)."""
+
+    repairs = None
 
     def header_fetch_parse(self, name, value):
-        if isinstance(value, str) and len(value) > _MAX_HEADER_BYTES and name.lower() in _STRUCTURE_HEADERS:
-            value = _reduced_structure_header(value)
+        if isinstance(value, str):
+            lname = name.lower()
+            if lname == "content-transfer-encoding":
+                value = _clean_cte(value)
+            elif lname in _STRUCTURE_HEADERS:
+                if self.repairs and lname == "content-type" and value in self.repairs:
+                    value = self.repairs[value]
+                elif len(value) > _MAX_HEADER_BYTES:
+                    value = _reduced_structure_header(value)
         return super().header_fetch_parse(name, value)
 
 
@@ -584,8 +606,160 @@ def _drop_oversized_headers(msg) -> None:
             del part[key]
 
 
+# --- tolerant multipart boundary (audit r4 R4-1) ------------------------------------------------------------------------
+# compat32 splits Content-Type parameters on ``;`` only, so ``boundary="B" charset=utf-8`` (missing ``;``), ``boundary="B"x``,
+# an unterminated quote, ``boundary=B"`` ... yield a boundary that never occurs in the body and the parser returns ONE
+# text part: every attachment gone, silently. ``policy.default`` tokenised such headers tolerantly. Layered, strict first:
+#   1. the strict compat32 parse (as before);
+#   2. a multipart whose payload is still one string (``_find_repairs``): candidate boundaries from the RAW header
+#      (quoted / unterminated / unquoted / RFC 2231), each VERIFIED against the body (a ``--<boundary>`` line must
+#      exist); else a boundary sniffed from the body itself (an opener line with its ``--X--`` closer);
+#   3. still unsplit: ``_eml_children`` adds a visible placeholder instead of dropping the attachments.
+# A repair re-parses the whole message with the corrected header (nested sloppy multiparts need further passes).
+_MAX_REPAIR_PASSES = 4
+_MAX_BOUNDARY_CANDIDATES = 16
+_LAX_MULTIPART = re.compile(r"\A[\s;,:]*multipart\s*(?:/\s*([A-Za-z0-9.+-]+))?", re.IGNORECASE)
+_BOUNDARY_NAME = re.compile(r"(?:^|[;,\s])boundary(\*\d*\*?)?\s*=\s*", re.IGNORECASE)
+_QUOTED = re.compile(r'"((?:[^"\\\r\n]|\\.){1,200})"')
+_TOKEN = re.compile(r'[^\s;,"]{1,200}')
+_SNIFF_LINE = re.compile(r"(?<![^\r\n])--([0-9A-Za-z'()+_,./:=?-][0-9A-Za-z'()+_,./:=? -]{0,68})[ \t]*(?=[\r\n]|\Z)")
+
+
+def _unfold(value: str) -> str:
+    return re.sub(r"\r?\n(?=[ \t])", "", value)
+
+
+def _boundary_candidates(raw: str) -> List[str]:
+    """Plausible boundaries named by a RAW Content-Type value, in the order a tolerant reader would try them. Linear:
+    the value is scanned in place (never sliced per match) and only the first 64 ``boundary`` words count."""
+    from itertools import islice
+    from urllib.parse import unquote
+    raw = _unfold(raw)
+    out: List[str] = []
+    segments: Dict[int, str] = {}
+    for m in islice(_BOUNDARY_NAME.finditer(raw), 64):
+        pos, star = m.end(), m.group(1)
+        quoted = raw.startswith('"', pos)
+        if star:                                           # RFC 2231: boundary*=cs'lang'v%41  /  boundary*0*=...
+            tok = _QUOTED.match(raw, pos) if quoted else _TOKEN.match(raw, pos)
+            if tok:
+                val = tok.group(1) if quoted else tok.group(0)
+                if star.endswith("*"):
+                    val = unquote(re.sub(r"\A[^']*'[^']*'", "", val, count=1), encoding="latin-1")
+                digits = star.strip("*")
+                if digits and len(digits) < 4:
+                    segments[int(digits)] = val
+                elif not digits:
+                    out.append(val)
+            continue
+        if quoted:
+            closed = _QUOTED.match(raw, pos)
+            if closed:
+                out.append(re.sub(r"\\(.)", r"\1", closed.group(1)))
+            unterminated = _TOKEN.match(raw, pos + 1)      # boundary="B  (no closing quote): up to ; or white space
+            if unterminated:
+                out.append(unterminated.group(0))
+        else:
+            tok = _TOKEN.match(raw, pos)
+            if tok:
+                out.append(tok.group(0))
+    if segments:
+        out.insert(0, "".join(segments[k] for k in sorted(segments)))
+    return list(dict.fromkeys(b for b in out if b))[:_MAX_BOUNDARY_CANDIDATES]
+
+
+_LINE_END = re.compile(r"[ \t]*(?:\r\n|\r|\n|\Z)")
+
+
+def _has_boundary_line(body: str, boundary: str) -> bool:
+    """The test ``email.feedparser`` applies: a line ``--boundary`` or ``--boundary--`` (trailing blanks allowed; lines end
+    with CRLF, CR or LF). Plain ``str.find`` plus one precompiled tail pattern: a regular expression built per candidate
+    thrashed the ``re`` cache (5000 parts x 20 candidates: 35 s of ``re.compile``) and every candidate is hostile input."""
+    marker = "--" + boundary
+    at = body.find(marker)
+    while at >= 0:
+        if at == 0 or body[at - 1] in "\r\n":
+            end = at + len(marker)
+            if body.startswith("--", end):
+                end += 2
+            if _LINE_END.match(body, end):
+                return True
+        at = body.find(marker, at + 1)
+    return False
+
+
+def _sniff_boundary(body: str) -> Optional[str]:
+    """Last resort for a header that names no usable boundary (e.g. a gateway wrapped it onto an unindented line): an
+    opener line ``--X`` of the body that is also closed by ``--X--`` (or repeated)."""
+    seen: Dict[str, int] = {}
+    closed = set()
+    order: List[str] = []
+    for n, m in enumerate(_SNIFF_LINE.finditer(body)):
+        if n >= 100_000:
+            break
+        name = m.group(1)
+        if name.endswith("--") and len(name) > 2:
+            closed.add(name[:-2])
+        else:
+            if name not in seen:
+                order.append(name)
+            seen[name] = seen.get(name, 0) + 1
+    for name in order:
+        if name in closed or seen[name] >= 2:
+            return name
+    return None
+
+
+def _first_content_type(part) -> Optional[str]:
+    for key, value in part.raw_items():
+        if key.lower() == "content-type" and isinstance(value, str):
+            return value
+    return None
+
+
+def _find_repairs(msg, known: Dict[str, str]) -> Dict[str, str]:
+    """Raw Content-Type value -> replacement, for every multipart of ``msg`` that was NOT split into parts although its
+    body carries boundary lines."""
+    found: Dict[str, str] = {}
+    for part in msg.walk():
+        if not isinstance(part._payload, str):             # a split multipart / message part has a list
+            continue
+        raw = _first_content_type(part)
+        if raw is None or raw in known or raw in found:
+            continue
+        lax = _LAX_MULTIPART.match(raw)
+        if part.get_content_maintype() != "multipart" and not lax:
+            continue
+        body = part._payload
+        if not body.strip():
+            continue
+        boundary = next((b for b in _boundary_candidates(raw) if _has_boundary_line(body, b)), None) or _sniff_boundary(body)
+        if boundary is None:
+            continue
+        sub = (part.get_content_subtype() if part.get_content_maintype() == "multipart" else (lax.group(1) or "mixed"))
+        if not re.fullmatch(r"[A-Za-z0-9.+-]{1,40}", sub or ""):
+            sub = "mixed"
+        found[raw] = 'multipart/%s; boundary="%s"' % (sub, boundary.replace("\\", "\\\\").replace('"', '\\"'))
+    return found
+
+
+def _is_unsplit_multipart(part) -> bool:
+    """A part declared multipart whose body is still one string (nothing to split on): its content is unreachable."""
+    if not isinstance(part._payload, str) or not part._payload.strip():
+        return False
+    raw = _first_content_type(part)
+    return part.get_content_maintype() == "multipart" or bool(raw and _LAX_MULTIPART.match(raw))
+
+
 def _parse_mail(data: bytes):
-    msg = BytesParser(policy=_MAIL_POLICY).parsebytes(data)
+    pol, repairs = _MAIL_POLICY, {}
+    for _ in range(_MAX_REPAIR_PASSES + 1):
+        msg = BytesParser(policy=pol).parsebytes(data)
+        new = _find_repairs(msg, repairs)
+        if not new:
+            break
+        repairs.update(new)
+        pol = _MAIL_POLICY.clone(repairs=repairs)
     _drop_oversized_headers(msg)
     return msg
 
@@ -932,11 +1106,15 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             if part.get_content_type() == "message/rfc822":
                 payload = part.get_payload()
                 inner = payload[0] if isinstance(payload, list) and payload else None
-                cte = (_raw_header(part, "content-transfer-encoding") or "").lower()
+                cte = _clean_cte(_raw_header(part, "content-transfer-encoding") or "").lower()
                 if inner is not None and cte in ("base64", "quoted-printable"):
                     # RFC-illegal but sent by some gateways: the stdlib parsed the still-ENCODED text as a message.
                     skip.update(id(p) for p in inner.walk())
                     inner = _decode_encoded_message(inner, cte)
+                    if inner is None:                      # not decodable: say so (it has no name/disposition, so it would vanish)
+                        budget.take_member()
+                        out.append(_not_importable(fname or "Weitergeleitete E-Mail.eml", reason="kodierte E-Mail nicht lesbar"))
+                        return
                 if inner is not None:
                     skip.update(id(p) for p in inner.walk())
                     if fname:
@@ -985,6 +1163,12 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         # Anhänge + eingebettete Bilder — walk() durchläuft auch verschachtelte MIME-Strukturen
         try:
             for part in msg.walk():
+                if _is_unsplit_multipart(part) and id(part) not in skip:
+                    # r4 R4-1: no usable boundary even after the tolerant search - say so, never drop the attachments silently
+                    if budget.can_take_member():
+                        budget.take_member()
+                        out.append(_not_importable("Anhänge", reason="MIME-Struktur nicht lesbar (Multipart ohne gültige Grenze)"))
+                    continue
                 if part.get_content_maintype() == "multipart" or part is body_part or id(part) in skip:
                     continue
                 if not budget.can_take_member():
