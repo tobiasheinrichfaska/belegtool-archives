@@ -27,3 +27,12 @@ def unsupported_zip_member(info) -> str:
     if info.compress_type not in _SAFE_ZIP_COMPRESS_TYPES:
         return f"nicht unterstütztes Komprimierverfahren ({info.compress_type})"
     return ""
+
+
+# Audit r20 S-5: a deflate member declaring 400 MB of zeros (398 KB zip) is inside the
+# 500 MB bomb cap but costs ~30 s and ~1.5 GiB RSS to inflate. A big member with an
+# absurd compression ratio is never a legitimate PDF/image/mail -> refuse the archive
+# up front, from the declared sizes (nothing is inflated).
+ZIP_SUSPECT_MEMBER_BYTES = 100 * 1024 * 1024  # only members declared larger than this
+ZIP_SUSPECT_RATIO = 200                       # ... and larger than ratio * compressed size
+ZIP_RATIO_REFUSAL = "ZIP-Archiv enthält einen Eintrag mit unplausibler Kompressionsrate"

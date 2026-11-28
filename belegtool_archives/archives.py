@@ -26,7 +26,8 @@ from email.parser import BytesParser
 from typing import Any, Callable, Dict, List, Optional, Union
 
 from . import msg_reader
-from .limits import BOMB_CAP_BYTES, BOMB_CAP_ENTRIES, unsupported_zip_member
+from .limits import (BOMB_CAP_BYTES, BOMB_CAP_ENTRIES, ZIP_RATIO_REFUSAL,
+                     ZIP_SUSPECT_MEMBER_BYTES, ZIP_SUSPECT_RATIO, unsupported_zip_member)
 
 logger = logging.getLogger("belegtool_archives")
 
@@ -268,6 +269,12 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 raise ValueError(
                     f"ZIP-Archiv enthält zu viele Einträge ({len(members)} > {budget.max_members})."
                 )
+            # S-5: huge declared member + absurd ratio -> refuse the whole archive
+            # (module-level thresholds are read at call time; tests may lower them).
+            for info in members:
+                if (info.file_size > ZIP_SUSPECT_MEMBER_BYTES
+                        and info.file_size > ZIP_SUSPECT_RATIO * max(info.compress_size, 1)):
+                    raise ValueError(ZIP_RATIO_REFUSAL)
             total_uncompressed = sum(info.file_size for info in members)
             if total_uncompressed > budget.max_bytes:
                 raise ValueError(
