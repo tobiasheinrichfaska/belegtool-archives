@@ -583,29 +583,76 @@ def _charset_candidates(label: Optional[str]) -> List[str]:
 
 
 def _decode_text(raw: bytes, label: Optional[str]) -> str:
-    """Decode a mail body with a charset label that may be unknown or oddly spelled. NEVER raises:
-    the label (and its aliases) first, else UTF-8, else latin-1 (which cannot fail)."""
-    for codec in _charset_candidates(label):
+    """Decode mail text whose charset label may be wrong, unknown or oddly spelled. NEVER raises and NEVER
+    replaces: a STRICT ladder — the label (and its aliases), UTF-8, cp1252, latin-1 (cannot fail). A mislabelled
+    "us-ascii"/"utf-8" over latin-1 bytes is the common real-world case; ``errors="replace"`` turned it into U+FFFD."""
+    for codec in _charset_candidates(label) + ["utf-8", "cp1252"]:
         try:
-            return raw.decode(codec, "replace")
+            return raw.decode(codec)
         except (LookupError, UnicodeError, ValueError):
             continue
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw.decode("latin-1")
+    return raw.decode("latin-1")
 
 
 def _text_of(part) -> str:
-    """Text of a ``text/*`` mail part; an unknown charset must not cost the whole mail (the
-    attachments — the invoices — would be lost with it)."""
-    try:
-        content = part.get_content()
-        if isinstance(content, str):
-            return content
-    except (LookupError, UnicodeError, ValueError, TypeError):
-        pass
+    """Text of a ``text/*`` mail part; an unknown or wrong charset must not cost the mail (the attachments —
+    the invoices — would be lost with it) nor turn letters into U+FFFD."""
     return _decode_text(part.get_payload(decode=True) or b"", part.get_content_charset())
+
+
+def _latin1_view(value: str) -> str:
+    """A raw header value as one char per ORIGINAL byte (8-bit header bytes arrive as surrogate escapes)."""
+    try:
+        return value.encode("ascii", "surrogateescape").decode("latin-1")
+    except UnicodeEncodeError:
+        return value.encode("utf-8", "replace").decode("latin-1")
+
+
+def _raw_header(part, name: str) -> Optional[str]:
+    for key, value in part.raw_items():
+        if key.lower() == name and isinstance(value, str):
+            return _latin1_view(re.sub(r"\r?\n(?=[ \t])", "", value)).strip()
+    return None
+
+
+def _decode_header_words(value: str) -> str:
+    """RFC 2047 text (``value`` = one char per byte) through the strict ladder, chunk by chunk."""
+    from email.header import decode_header
+    out = []
+    for chunk, charset in decode_header(value):
+        raw = chunk if isinstance(chunk, bytes) else chunk.encode("latin-1", "replace")
+        out.append(_decode_text(raw, charset))
+    return "".join(out)
+
+
+def _header_text(part, name: str) -> Optional[str]:
+    """A text header (Subject) decoded with the strict ladder instead of the stdlib's ``errors="replace"``."""
+    raw = _raw_header(part, name)
+    return None if raw is None else _decode_header_words(raw)
+
+
+def _filename_of(part) -> Optional[str]:
+    """``Content-Disposition: filename`` else ``Content-Type: name`` (like ``get_filename``), RFC 2047 words and
+    RFC 2231 values decoded with the strict ladder; an unknown charset keeps its letters."""
+    from email.message import Message
+    try:
+        probe = Message()                                  # compat32: no header parsing that replaces bytes
+        for header in ("content-disposition", "content-type"):
+            raw = _raw_header(part, header)
+            if raw is not None:
+                probe[header] = raw
+        for header, key in (("content-disposition", "filename"), ("content-type", "name")):
+            for k, v in probe.get_params(header=header) or []:
+                if k.lower() != key:
+                    continue
+                if isinstance(v, tuple):                   # RFC 2231: (charset, language, value)
+                    text = _decode_text(v[2].encode("latin-1", "replace"), v[0] or None)
+                else:
+                    text = _decode_header_words(v)
+                return text.strip()
+        return None
+    except Exception:
+        return part.get_filename()
 
 
 # A mail starts with a header field ("Name:" — RFC 5322 field-name characters, any case) or an mbox "From " line.
@@ -740,9 +787,14 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         # Kein From/Subject ins Log (PII) — nur dass das Parsing lief.
         logger.debug("EML-Parsing abgeschlossen")
         try:
-            base_name = _build_base_name(msg["subject"], msg["date"])
+            subject = _header_text(msg, "subject")
         except Exception:
-            base_name = "E-Mail"
+            subject = None
+        try:
+            date = msg["date"]
+        except Exception:
+            date = None
+        base_name = _build_base_name(subject, date)
 
         # Body extrahieren
         try:
@@ -793,7 +845,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
 
         def _one_part(part) -> None:
             disp = (part.get("Content-Disposition") or "").lower()
-            fname = part.get_filename()
+            fname = _filename_of(part)
             maintype = part.get_content_maintype()
 
             # A forwarded mail ("als Anhang weiterleiten"): its body AND attachments go into a folder, like
@@ -808,7 +860,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                         name = fname if _is_nestable(fname) else fname + ".eml"
                     else:
                         try:
-                            subject = _plain_name(str(inner["subject"] or ""))
+                            subject = _plain_name(_header_text(inner, "subject") or "")
                         except Exception:
                             subject = ""
                         name = (subject or "Weitergeleitete E-Mail") + ".eml"
@@ -855,7 +907,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 except Exception as e:
                     logger.warning("Mail-Teil nicht importierbar: %s", e)
                     try:
-                        label = part.get_filename() or "Anhang"
+                        label = _filename_of(part) or "Anhang"
                     except Exception:
                         label = "Anhang"
                     out.append(_not_importable(label, reason=_fail_reason(e)))
