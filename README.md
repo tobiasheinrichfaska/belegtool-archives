@@ -14,6 +14,11 @@ host application. Origin: split out with its full history from DigitalerUnterlag
 - Zip members are limited to stored/deflate (bzip2/LZMA are refused); tar streams (gz/bz2/xz, multi-stream) are
   inflated bounded by the remaining budget; member paths become folder nodes (path traversal and drive letters
   stripped, total folder depth capped).
+- Zip ratio guard (0.2.0): a member declared larger than 100 MiB **and** more than 200x its compressed size is degraded
+  individually ("nicht importierbar (ZIP-Archiv enthält einen Eintrag mit unplausibler Kompressionsrate)"), siblings
+  are still extracted. It only looks at the declared header sizes, so it is a cheap pre-filter, **not** a security
+  boundary (headers can lie; many medium members stay under the threshold). The real boundary is the actual-read cap
+  (`limits.BOMB_CAP_BYTES`, 500 MB, shared across nesting levels).
 - Mail: body + attachments (EML via the standard library; MSG via the own reader `msg_reader.py` on `olefile` + `compressed-rtf`, extra `msg`). An Outlook message attached to a `.msg` is recursed like any nested container.
 
 ## Converting members

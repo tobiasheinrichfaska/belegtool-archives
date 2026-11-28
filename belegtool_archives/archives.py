@@ -269,12 +269,6 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 raise ValueError(
                     f"ZIP-Archiv enthält zu viele Einträge ({len(members)} > {budget.max_members})."
                 )
-            # S-5: huge declared member + absurd ratio -> refuse the whole archive
-            # (module-level thresholds are read at call time; tests may lower them).
-            for info in members:
-                if (info.file_size > ZIP_SUSPECT_MEMBER_BYTES
-                        and info.file_size > ZIP_SUSPECT_RATIO * max(info.compress_size, 1)):
-                    raise ValueError(ZIP_RATIO_REFUSAL)
             total_uncompressed = sum(info.file_size for info in members)
             if total_uncompressed > budget.max_bytes:
                 raise ValueError(
@@ -306,6 +300,13 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 unsafe = unsupported_zip_member(info)
                 if unsafe:
                     _insert_by_path(result, folders, _not_importable(base, reason=unsafe))
+                    continue
+                # S-5: huge declared member + absurd ratio -> degrade THIS member (nothing
+                # is inflated). Cheap pre-filter on the DECLARED sizes only; the real bound
+                # is the actual-read budget below. Thresholds are read at call time.
+                if (info.file_size > ZIP_SUSPECT_MEMBER_BYTES
+                        and info.file_size > ZIP_SUSPECT_RATIO * max(info.compress_size, 1)):
+                    _insert_by_path(result, folders, _not_importable(base, reason=ZIP_RATIO_REFUSAL))
                     continue
                 # One bad member (encrypted, corrupt stream) degrades WITH its reason
                 # instead of aborting the whole archive — mirrors the tar loop.
