@@ -83,6 +83,9 @@ _ARCHIVE_MAX_DEPTH = 10
 # per-member _MAX_PATH_DEPTH cap. Guarded by tests/test_archive_total_depth.py.
 _MAX_TOTAL_FOLDER_DEPTH = 120
 
+# Upper bound on the TOTAL number of tar headers (files + directories + links) walked per container.
+_MAX_TAR_HEADERS = 20_000
+
 # Member extensions that are themselves containers — recursed into, not converted.
 _NESTABLE_EXTS = {".zip", ".tar", ".tgz", ".eml", ".msg"}
 
@@ -439,13 +442,21 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         # PLAIN tar only: the stream above is already inflated; auto-detection
         # ("r:*") would inflate a still-compressed inner layer UNBOUNDED again.
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
-            file_members = [m for m in tf.getmembers() if m.isfile()]
+            # Iterate LAZILY and enforce the entry cap while doing so: getmembers() builds a TarInfo
+            # for EVERY header first (audit: 600k empty headers = a 1.3 MB .tar.gz -> 13.8 s, 900 MB RSS
+            # before the cap was even looked at). Non-file headers (dirs, links) cost the same, so they
+            # are bounded too.
+            file_members = []
+            headers = 0
+            max_headers = max(_MAX_TAR_HEADERS, 40 * budget.max_members)
+            for m in tf:
+                headers += 1
+                if headers > max_headers or (m.isfile() and len(file_members) >= budget.max_members):
+                    raise ValueError(f"TAR-Archiv enthält zu viele Einträge (> {budget.max_members}).")
+                if m.isfile():
+                    file_members.append(m)
 
             # Per-container cheap pre-checks against TAR-Bomben (declared sizes).
-            if len(file_members) > budget.max_members:
-                raise ValueError(
-                    f"TAR-Archiv enthält zu viele Einträge ({len(file_members)} > {budget.max_members})."
-                )
             total_uncompressed = sum(m.size for m in file_members)
             if total_uncompressed > budget.max_bytes:
                 raise ValueError(
@@ -624,6 +635,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             if not budget.can_take_member():
                 out.append(_not_importable("Weitere Anhänge", reason="Limit überschritten"))
                 break
+            budget.take_member()  # EVERY attachment kind counts (links/unsupported ones used to bypass the cap)
             fname = "Anhang"  # gebunden, bevor att-Zugriffe werfen können
             try:
                 fname = att.name or "Anhang"
@@ -632,7 +644,6 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 elif att.kind != "data":
                     out.append(_not_importable(fname, reason=att.reason))
                 elif att.size:
-                    budget.take_member()
                     if budget.would_exceed(att.size):
                         out.append(_not_importable(fname, reason="zu groß"))
                     else:
@@ -648,8 +659,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
 
     def _embedded_message(att, fname: str, depth: int, folder_depth: int) -> Dict[str, Any]:
         """An attached Outlook message is recursed into a folder of ITS body + attachments (extract-msg
-        degraded it to "nicht importierbar"); same depth/budget rules as every nested container."""
-        budget.take_member()
+        degraded it to "nicht importierbar"); same depth/budget rules as every nested container.
+        (The member was already counted by the attachment loop.)"""
         if not _is_nestable(fname):
             fname = (att.display_name or fname) + ".msg"
         if depth + 1 > budget.max_depth or folder_depth + 1 >= _MAX_TOTAL_FOLDER_DEPTH:

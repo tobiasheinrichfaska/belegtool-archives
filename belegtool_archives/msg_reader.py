@@ -33,8 +33,23 @@ from . import rtf_deencap
 #: Largest single stream the reader loads without being told otherwise (bodies; the importer passes the
 #: remaining byte budget for attachments).
 MAX_BODY_BYTES = 64 * 1024 * 1024
-#: Compressed RTF may inflate ~8x; bound its (compressed) input so the output stays far below the bomb cap.
-MAX_RTF_BYTES = 32 * 1024 * 1024
+#: A property table (``__properties_version1.0``) is a few KB in real mail (16 bytes per entry). Audit: a 61 MB one
+#: (2 M entries) cost 2.5 s and ~800 MB per message, repeated for every embedded message.
+MAX_PROPS_BYTES = 2 * 1024 * 1024
+#: Same for an attachment's property table.
+MAX_ATTACH_PROPS_BYTES = 1024 * 1024
+#: Attachment name / content-id / display-name streams: file names, never megabytes.
+MAX_NAME_BYTES = 64 * 1024
+#: RTF is decoded in pure Python (~0.6 MB of hostile compressed input per second, ~5 s of CPU per MB at the old 32 MB
+#: cap = >160 s per message, GIL-bound and uncancellable), so the limits are about TIME, not memory:
+#: compressed input per body ...
+MAX_RTF_BYTES = 4 * 1024 * 1024
+#: ... decompressed size per body (the header's ``raw_size`` is enforced — compressed_rtf ignored it) ...
+MAX_RTF_RAW_BYTES = 8 * 1024 * 1024
+#: ... decompressed bytes over ALL messages of one file (an embedded message repeats the work otherwise) ...
+MAX_RTF_TOTAL_BYTES = 16 * 1024 * 1024
+#: ... and the de-encapsulation pass (0.2-0.5 s per MB) only runs up to this size; larger RTF is handed over as .rtf.
+MAX_DEENCAP_BYTES = 4 * 1024 * 1024
 
 _UNSENT = 0x8                      # PidTagMessageFlags MSGFLAG_UNSENT
 _STORE_UNICODE_OK = 0x00040000     # PidTagStoreSupportMask
@@ -68,6 +83,69 @@ def _codec_for(codepage: int) -> str:
         return "latin-1"
 
 
+def decompress_rtf(data: bytes, max_raw: int) -> bytes:
+    """Decompress a compressed-RTF container (MS-OXRTFCP) — LZFu or stored (MELA) — producing exactly the
+    header's ``raw_size`` bytes. Unlike ``compressed_rtf.decompress`` (which ignores ``raw_size`` and inflates
+    whatever the stream expands to) the declared size is checked against ``max_raw`` BEFORE any work and bounds
+    the output. Raises :class:`MsgTooLarge` above the cap, :class:`MsgError` for anything malformed (bad CRC,
+    short stream, size mismatch)."""
+    from compressed_rtf.crc32 import crc32
+    from compressed_rtf.compressed_rtf import INIT_DICT
+    if len(data) < 16:
+        raise MsgError("RTF-Container zu kurz")
+    comp_size, raw_size, kind, crc = struct.unpack("<II4sI", data[:16])
+    if raw_size > max_raw:
+        raise MsgTooLarge("RTF-Text größer als erlaubt")
+    if comp_size < 12:
+        raise MsgError("RTF-Container beschädigt")
+    src = data[16:4 + comp_size]
+    if kind == b"MELA":
+        if crc != 0 or len(src) < raw_size:
+            raise MsgError("RTF-Container beschädigt")
+        return bytes(src[:raw_size])
+    if kind != b"LZFu":
+        raise MsgError("unbekannte RTF-Komprimierung")
+    if crc32(src) != crc:
+        raise MsgError("RTF-Prüfsumme ungültig")
+    window = bytearray(INIT_DICT) + b" " * (4096 - len(INIT_DICT))
+    write = len(INIT_DICT)
+    out = bytearray()
+    i, n = 0, len(src)
+    while i < n:
+        control = src[i]
+        i += 1
+        if len(out) > raw_size:                          # the stream expands beyond what its header declares
+            raise MsgError("RTF-Größe stimmt nicht mit dem Kopf überein")
+        for bit in range(8):
+            if i >= n:
+                break
+            if control >> bit & 1:
+                if i + 1 >= n:
+                    i = n
+                    break
+                token = (src[i] << 8) | src[i + 1]
+                i += 2
+                offset, length = token >> 4, (token & 15) + 2
+                if offset == write:                      # end marker
+                    i = n
+                    break
+                for _ in range(length):
+                    ch = window[offset]
+                    offset = (offset + 1) & 4095
+                    out.append(ch)
+                    window[write] = ch
+                    write = (write + 1) & 4095
+            else:
+                ch = src[i]
+                i += 1
+                out.append(ch)
+                window[write] = ch
+                write = (write + 1) & 4095
+    if len(out) != raw_size:                             # lying header (too small: stopped above) or truncated stream
+        raise MsgError("RTF-Größe stimmt nicht mit dem Kopf überein")
+    return bytes(out)
+
+
 def _parse_props(stream: Optional[bytes], header: int) -> dict:
     """{(tag_id, prop_type): 8 value bytes} of a ``__properties_version1.0`` stream (fixed-size values only
     are interpreted; variable-length ones live in their own ``__substg1.0_`` streams)."""
@@ -92,12 +170,22 @@ class MsgAttachment:
         self._owner = owner
         self._path = owner._prefix + [storage]
         ole = owner._ole
-        props = _parse_props(owner._stream_path(self._path + ["__properties_version1.0"], cap=1 << 20), 8)
+        try:
+            props = _parse_props(owner._stream_path(self._path + ["__properties_version1.0"],
+                                                    cap=MAX_ATTACH_PROPS_BYTES), 8)
+        except MsgTooLarge:
+            props = {}
         self._method = (_int32(props, 0x3705) or 0) & 7
-        self.long_name = owner._string("3707", self._path)
-        self.short_name = owner._string("3704", self._path)
-        self.display_name = owner._string("3001", self._path)
-        self.content_id = owner._string("3712", self._path)
+
+        def short_string(tag: str) -> Optional[str]:
+            try:
+                return owner._string(tag, self._path, cap=MAX_NAME_BYTES)
+            except MsgTooLarge:                       # a "name" of megabytes is not a name: ignore it
+                return None
+        self.long_name = short_string("3707")
+        self.short_name = short_string("3704")
+        self.display_name = short_string("3001")
+        self.content_id = short_string("3712")
         data_path = self._path + ["__substg1.0_37010102"]
         emb_path = self._path + ["__substg1.0_3701000D"]
         self.kind, self.reason, self.size = "unsupported", "", 0
@@ -138,8 +226,10 @@ class MsgMessage:
         self._parent = parent
         self._depth = 0 if parent is None else parent._depth + 1
         self._cache = {}
+        # One decompressed-RTF budget per FILE: embedded messages draw from their parent's.
+        self._rtf_left = [MAX_RTF_TOTAL_BYTES] if parent is None else parent._rtf_left
         header = 32 if parent is None else 24
-        self._props = _parse_props(self._stream_path(prefix + ["__properties_version1.0"], cap=MAX_BODY_BYTES), header)
+        self._props = _parse_props(self._stream_path(prefix + ["__properties_version1.0"], cap=MAX_PROPS_BYTES), header)
         if not self._props and not ole.exists(prefix + ["__properties_version1.0"]):
             raise MsgError("keine Nachrichten-Eigenschaften (kein Outlook-.msg)")
 
@@ -177,12 +267,12 @@ class MsgMessage:
             return _codec_for(cp)
         return self._parent._encoding if self._parent is not None else "iso-8859-15"
 
-    def _string(self, tag: str, path: Optional[List[str]] = None) -> Optional[str]:
+    def _string(self, tag: str, path: Optional[List[str]] = None, cap: int = MAX_BODY_BYTES) -> Optional[str]:
         base = (self._prefix if path is None else path) + ["__substg1.0_" + tag]
         uni, ansi = (base[:-1] + [base[-1] + "001F"]), (base[:-1] + [base[-1] + "001E"])
         order = (uni, ansi) if self.strings_unicode else (ansi, uni)
         for p in order:                               # the other type is a fallback for sloppy writers
-            raw = self._stream_path(p, cap=MAX_BODY_BYTES)
+            raw = self._stream_path(p, cap=cap)
             if raw is not None:
                 enc = "utf-16-le" if p is uni else self._encoding
                 return raw.decode(enc, "replace")
@@ -211,13 +301,21 @@ class MsgMessage:
 
     @property
     def rtf_body(self) -> Optional[bytes]:
-        """Decompressed RTF (PidTagRtfCompressed 0x1009, LZFu/MELA); ``None`` if absent or unreadable."""
+        """Decompressed RTF (PidTagRtfCompressed 0x1009, LZFu/MELA); ``None`` if absent, unreadable or over the
+        size/budget limits (then :meth:`main_body` reports it as too large when nothing else is importable)."""
         if "rtf" not in self._cache:
             value = None
             try:
                 raw = self._stream("__substg1.0_10090102", cap=MAX_RTF_BYTES)
                 if raw:
-                    value = compressed_rtf.decompress(raw)
+                    if len(raw) >= 16:                # header raw_size is charged BEFORE any decoding
+                        declared = struct.unpack_from("<I", raw, 4)[0]
+                        if declared > self._rtf_left[0]:
+                            raise MsgTooLarge("RTF-Budget erschöpft")
+                        self._rtf_left[0] -= min(declared, MAX_RTF_RAW_BYTES)
+                    value = decompress_rtf(raw, MAX_RTF_RAW_BYTES)
+            except MsgTooLarge:
+                self._cache["rtf_limited"] = True
             except Exception:                         # bad CRC / truncated container: body just absent
                 value = None
             self._cache["rtf"] = value
@@ -228,7 +326,8 @@ class MsgMessage:
         if "deencap" not in self._cache:
             rtf = self.rtf_body
             try:
-                self._cache["deencap"] = rtf_deencap.deencapsulate(rtf) if rtf else None
+                self._cache["deencap"] = (rtf_deencap.deencapsulate(rtf)
+                                          if rtf and len(rtf) <= MAX_DEENCAP_BYTES else None)
             except Exception:
                 self._cache["deencap"] = None
         return self._cache["deencap"]
@@ -268,6 +367,8 @@ class MsgMessage:
             return ".txt", self.text_body.encode("utf-8")
         if self.rtf_body:
             return ".rtf", self.rtf_body
+        if self._cache.get("rtf_limited"):
+            raise MsgTooLarge("RTF-Text größer als erlaubt")
         return None
 
     def attachments(self) -> Iterator[MsgAttachment]:
@@ -282,7 +383,16 @@ class MsgMessage:
             if not name.startswith("__attach") or name in seen:
                 continue
             seen.add(name)
-            yield MsgAttachment(self, name)
+            try:
+                yield MsgAttachment(self, name)
+            except GeneratorExit:
+                raise
+            except Exception:                         # unreadable storage: the importer shows it, the rest goes on
+                stub = MsgAttachment.__new__(MsgAttachment)
+                stub._owner, stub._path, stub._method = self, self._prefix + [name], 0
+                stub.long_name = stub.short_name = stub.display_name = stub.content_id = None
+                stub.kind, stub.reason, stub.size = "unsupported", "Anhang nicht lesbar", 0
+                yield stub
 
 
 def open_msg(data: bytes) -> MsgMessage:
