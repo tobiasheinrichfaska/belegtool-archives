@@ -22,6 +22,7 @@ import os
 import re
 import zipfile
 from email import policy
+from email.message import EmailMessage
 from email.parser import BytesParser
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -529,28 +530,57 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
 # --- e-mail header caps -----------------------------------------------------------------------------------------------
 # The stdlib header parser is QUADRATIC in memory for a header made of many RFC 2047 encoded words (280 KB -> 2.7 GB,
 # 700 KB -> the host is OOM-killed) and CPU-quadratic for Content-Type parameters, the latter already while PARSING
-# (audit r2 R2-1). No real header is anywhere near 16 KB, so a larger one is read as empty and dropped after parsing.
+# (audit r2 R2-1). No real header is anywhere near 16 KB, so a larger one is dropped after parsing.
 _MAX_HEADER_BYTES = 16 * 1024
 
+# Headers the MIME parser itself reads while building the part tree. They are read as plain strings and never
+# RFC-2047-decoded (so a long one costs no memory), but dropping one would silently turn a multipart mail into one
+# text body (audit r3 R3-5): they are REDUCED instead when they exceed the cap (``_MailPolicy``).
+_STRUCTURE_HEADERS = frozenset({"content-type", "content-disposition", "content-transfer-encoding", "mime-version"})
+_BOUNDARY_PARAM = re.compile(r'(?:^|[;\s])boundary\s*=\s*(?:"([^"\r\n]{1,200})"|([^\s;"]{1,200}))', re.IGNORECASE)
 
-class _CappedPolicy(policy.EmailPolicy):
-    """``policy.default`` whose header parsing never sees a value above ``_MAX_HEADER_BYTES``."""
+
+def _reduced_structure_header(value: str) -> str:
+    """What the parser gets of a structural header above the cap: its leading ``type/subtype`` (or disposition /
+    encoding token) and, for a Content-Type, the boundary found by a LINEAR scan. The stdlib's own parameter parser
+    is quadratic on unbalanced quotes in some Python versions (3.12.3: 800 KB of ``;`` after one ``"`` runs for
+    minutes), so it must never see the full value."""
+    head = value[:200].split(";", 1)[0].strip()
+    found = _BOUNDARY_PARAM.search(value)
+    if found:
+        head += '; boundary="%s"' % (found.group(1) or found.group(2))
+    return head
+
+
+class _MailPolicy(policy.Compat32):
+    """compat32 (plain-string headers: ``Message.get_content_type`` & co. split the string, linear; ``policy.default``
+    re-ran the structured-header parser ~11x per part, 150 ms for a 15 KB header — audit r3 R3-1), with oversized
+    structural headers reduced at fetch time."""
 
     def header_fetch_parse(self, name, value):
-        if isinstance(value, str) and len(value) > _MAX_HEADER_BYTES:
-            value = ""
+        if isinstance(value, str) and len(value) > _MAX_HEADER_BYTES and name.lower() in _STRUCTURE_HEADERS:
+            value = _reduced_structure_header(value)
         return super().header_fetch_parse(name, value)
 
 
-_MAIL_POLICY = _CappedPolicy()
+class _MailPart(EmailMessage):
+    """``EmailMessage`` (for ``get_body``) over raw string headers: the stdlib reads ``is_attachment`` off a PARSED
+    Content-Disposition header, which compat32 does not produce."""
+
+    def is_attachment(self):
+        return self.get_content_disposition() == "attachment"
+
+
+_MAIL_POLICY = _MailPolicy(message_factory=_MailPart)
 
 
 def _drop_oversized_headers(msg) -> None:
     """Remove every header above the cap from ``msg`` and all its parts (``raw_items`` is the unparsed value, so the
     check itself costs nothing). The part stays importable: a dropped Subject becomes "E-Mail", a dropped
-    Content-Type text/plain, a dropped Content-Disposition falls back to the ``name=`` of the Content-Type."""
+    Date its absence. The STRUCTURAL headers (Content-Type & co.) are reduced at fetch time instead (``_MailPolicy``)."""
     for part in msg.walk():
-        for key in {k for k, v in part.raw_items() if isinstance(v, str) and len(v) > _MAX_HEADER_BYTES}:
+        for key in {k for k, v in part.raw_items()
+                    if isinstance(v, str) and len(v) > _MAX_HEADER_BYTES and k.lower() not in _STRUCTURE_HEADERS}:
             del part[key]
 
 
@@ -642,7 +672,7 @@ def _filename_of(part) -> Optional[str]:
         probe = Message()                                  # compat32: no header parsing that replaces bytes
         for header in ("content-disposition", "content-type"):
             raw = _raw_header(part, header)
-            if raw is not None:
+            if raw is not None and len(raw) <= _MAX_HEADER_BYTES:   # an absurd header: no name (parsing is quadratic)
                 probe[header] = raw
         for header, key in (("content-disposition", "filename"), ("content-type", "name")):
             for k, v in probe.get_params(header=header) or []:
@@ -803,7 +833,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         except Exception:
             subject = None
         try:
-            date = msg["date"]
+            date = _raw_header(msg, "date")
         except Exception:
             date = None
         base_name = _build_base_name(subject, date)
@@ -856,7 +886,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 out.append(_member_for_attachment(content, name, depth, folder_depth))
 
         def _one_part(part) -> None:
-            disp = (part.get("Content-Disposition") or "").lower()
+            disp = (_raw_header(part, "content-disposition") or "").lower()
             fname = _filename_of(part)
             maintype = part.get_content_maintype()
 
@@ -904,7 +934,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 if content:
                     _add_bytes(content, fname)
             elif maintype == "image":
-                cid = (part.get("Content-ID") or "").strip("<>")
+                cid = (_raw_header(part, "content-id") or "").strip("<>")
                 if "inline" in disp or cid:
                     fname = fname or f"Bild_{cid or 'inline'}.png"
                     content = part.get_payload(decode=True)
