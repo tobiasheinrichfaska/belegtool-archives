@@ -34,7 +34,8 @@ from email.parser import BytesParser
 from typing import Any, Callable, Dict, List, Optional, Union
 
 from . import msg_reader
-from .limits import BOMB_CAP_BYTES, BOMB_CAP_ENTRIES, unsupported_zip_member
+from .limits import (BOMB_CAP_BYTES, BOMB_CAP_ENTRIES, ZIP_RATIO_REFUSAL,
+                     ZIP_SUSPECT_MEMBER_BYTES, ZIP_SUSPECT_RATIO, unsupported_zip_member)
 
 logger = logging.getLogger("belegtool_archives")
 
@@ -704,6 +705,13 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
                 unsafe = unsupported_zip_member(info)
                 if unsafe:
                     _insert_by_path(result, folders, _not_importable(base, reason=unsafe))
+                    continue
+                # S-5: huge declared member + absurd ratio -> degrade THIS member (nothing
+                # is inflated). Cheap pre-filter on the DECLARED sizes only; the real bound
+                # is the actual-read budget below. Thresholds are read at call time.
+                if (info.file_size > ZIP_SUSPECT_MEMBER_BYTES
+                        and info.file_size > ZIP_SUSPECT_RATIO * max(info.compress_size, 1)):
+                    _insert_by_path(result, folders, _not_importable(base, reason=ZIP_RATIO_REFUSAL))
                     continue
                 # One bad member (encrypted, corrupt stream) degrades WITH its reason
                 # instead of aborting the whole archive — mirrors the tar loop.

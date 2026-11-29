@@ -14,6 +14,10 @@ host application. Origin: split out with its full history from DigitalerUnterlag
   work) is shared by all levels of one import.
 - ZIP members are read only as stored or deflated (bzip2 and LZMA members are refused). Tar streams (gzip, bzip2, xz; multi-stream) are
   inflated within the remaining budget.
+- Zip ratio guard: a member declared larger than 100 MiB **and** more than 200x its compressed size is degraded individually
+  (`<name> – nicht importierbar (ZIP-Archiv enthält einen Eintrag mit unplausibler Kompressionsrate)`); siblings are still extracted.
+  It only looks at the declared header sizes, so it is a cheap pre-filter, **not** a security boundary. The real boundary is the
+  actual-read budget shared across nesting levels.
 - Member paths become folder nodes. `/` and `\` both separate folders; `.`, `..` and drive segments such as `C:` are dropped. See
   [Naming](#naming).
 - Mail: body and attachments. EML is read with the standard library. MSG is read by the own reader `msg_reader.py` on `olefile` and

@@ -25,3 +25,15 @@ def unsupported_zip_member(info) -> str:
     if info.compress_type not in _SAFE_ZIP_COMPRESS_TYPES:
         return f"nicht unterstütztes Komprimierverfahren ({info.compress_type})"
     return ""
+
+
+# Audit r20 S-5: a deflate member declaring 400 MB of zeros (398 KB zip) is inside the
+# 500 MB bomb cap but costs ~1 s and ~0.8 GB RSS to inflate. A big member with an
+# absurd compression ratio is never a legitimate PDF/image/mail -> that member is
+# degraded ("nicht importierbar") up front, from the declared sizes (nothing is
+# inflated). This is only a cheap pre-filter, NOT a security boundary: headers can lie
+# and many medium members stay under the threshold. The real bound is the actual-read
+# budget (BOMB_CAP_BYTES, shared across nesting levels).
+ZIP_SUSPECT_MEMBER_BYTES = 100 * 1024 * 1024  # only members declared larger than this
+ZIP_SUSPECT_RATIO = 200                       # ... and larger than ratio * compressed size
+ZIP_RATIO_REFUSAL = "ZIP-Archiv enthält einen Eintrag mit unplausibler Kompressionsrate"
