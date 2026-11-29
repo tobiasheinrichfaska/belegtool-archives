@@ -4,19 +4,16 @@
 import pytest
 from belegtool_archives import rtf_deencap
 
-@pytest.mark.xfail(strict=True, reason="R9: fixed in the following commit")
 def test_surrogate_pair_is_one_character_text_and_html():
     t = rtf_deencap.deencapsulate(b"{\\rtf1\\ansi\\fromtext\\deff0 A\\u-10179?\\u-8704?B\\par}")
     assert t == ("text", "A\U0001F600B\r\n")
     h = rtf_deencap.deencapsulate(b"{\\rtf1\\ansi\\fromhtml1 {\\*\\htmltag19 <p>}A\\uc1\\u-10179?\\u-8704?B{\\*\\htmltag27 </p>}}")
     assert h == ("html", b"<p>A&#128512;B</p>")
 
-@pytest.mark.xfail(strict=True, reason="R9: fixed in the following commit")
 def test_lone_surrogates_become_replacement_character():
     assert rtf_deencap.deencapsulate(b"{\\rtf1\\ansi\\fromtext A\\u-10179? B\\u-8704? C\\par}") == ("text", "A� B� C\r\n")
     assert rtf_deencap.deencapsulate(b"{\\rtf1\\ansi\\fromtext A\\u-10179?\\par}") == ("text", "A�\r\n")
 
-@pytest.mark.xfail(strict=True, reason="R9: fixed in the following commit")
 def test_double_byte_ansi_code_page_text():
     esc = "".join("\\'%02x" % c for c in "日本語".encode("cp932"))
     assert rtf_deencap.deencapsulate(("{\\rtf1\\ansi\\ansicpg932\\fromtext\\deff0 " + esc + "\\par}").encode()) == ("text", "日本語\r\n")

@@ -85,12 +85,46 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
     stack = []
     st = _State()
     skip_after_u = 0
+    pending = bytearray()      # text: bytes of \'xx escapes, decoded TOGETHER (a double-byte code page: 932/936/949/950)
+    high = 0                   # a high UTF-16 surrogate waiting for its low half (\u-10179?\u-8704? = one character)
+
+    def flush():
+        nonlocal high
+        if pending:
+            out.append(bytes(pending).decode(codec, "replace"))
+            pending.clear()
+        if high:
+            high = 0
+            out.extend(b"&#65533;") if html else out.append("\ufffd")
 
     def emit_bytes(b: bytes):
         if html:
+            flush()
             out.extend(b)
         else:
-            out.append(b.decode(codec, "replace"))
+            if high:
+                flush()
+            pending.extend(b)
+
+    def emit_text(s: str):
+        flush()
+        out.append(s)
+
+    def emit_unit(code: int):
+        nonlocal high
+        if 0xD800 <= code <= 0xDBFF:
+            flush()
+            high = code
+            return
+        if 0xDC00 <= code <= 0xDFFF and high:
+            code, high = 0x10000 + ((high - 0xD800) << 10) + (code - 0xDC00), 0
+        elif code >= 0xD800 and code <= 0xDFFF:
+            code = 0xFFFD
+        flush()
+        if html:
+            out.extend(b"&#%d;" % code)
+        else:
+            out.append(chr(code))
 
     for m in _TOKEN.finditer(rtf):
         kind_ = "word" if m.group("word") is not None else m.lastgroup   # lastgroup would say "param"
@@ -122,17 +156,13 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
                 st.uc = max(0, int(param))
             elif word == b"u" and param is not None:
                 if not st.skip and (not html or st.tag or not st.htmlrtf):
-                    code = int(param) & 0xFFFF
-                    if html:
-                        out.extend(b"&#%d;" % code)
-                    else:
-                        out.append(chr(code))
+                    emit_unit(int(param) & 0xFFFF)
                 skip_after_u = st.uc
             elif not html and not st.skip:
                 if word in (b"par", b"line"):
-                    out.append("\r\n")
+                    emit_text("\r\n")
                 elif word == b"tab":
-                    out.append("\t")
+                    emit_text("\t")
         elif kind_ == "hex":
             if skip_after_u:
                 skip_after_u -= 1
@@ -152,6 +182,7 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
                 text = text[take:]
             if text and not st.skip and (not html or st.tag or not st.htmlrtf):
                 emit_bytes(text)
+    flush()
     if html:
         return ("html", bytes(out)) if out else None
     text = "".join(out)
