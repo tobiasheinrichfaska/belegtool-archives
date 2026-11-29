@@ -31,6 +31,8 @@ tree = extract_zip_to_structure(data, convert_member=convert_member)
 
 Without `convert_member` only `.pdf` members pass through; every other member degrades to a folder node
 `"<name> – nicht importierbar (<reason>)"`.
+An injected `convert_member` REPLACES that `.pdf` pass-through: it is called for every member, `.pdf` included, so it must
+return the PDF itself for `.pdf` members (a converter that raises for them turns them into `nicht importierbar`).
 
 ## Limits (all hard; every one reports a reason)
 

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Tobias Heinrich
 """Audit round 6: tests for the survivors of a fresh operator-based mutation run (118 mutants of the round-5 head).
 
-89 mutants were killed by the existing suite, 20 survivors are killed here (each verified by re-applying its mutation to a
+89 mutants were killed by the existing suite, 19 survivors are killed here (each verified by re-applying its mutation to a
 copy of the tree and running this file), 9 survivors are equivalent and deliberately NOT tested:
 - `grafted = True` as initial value in the repair loop: only runs the four passes instead of breaking early, the tried-set
   bounds the work either way (no behavioural difference).
