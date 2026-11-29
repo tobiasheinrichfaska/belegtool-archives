@@ -71,7 +71,11 @@ For hosts that inject `convert_member`:
   all nesting levels. The total of bytes read or inflated, which is never refunded, may reach 4 times that.
 - **Output is charged:** the part of the converter's result that exceeds its input (the input is already charged) counts against the byte
   budget and the work budget. A PDF passed through unchanged costs nothing extra. If the output does not fit, that member becomes a stub
-  with the reason `zu groß`; the rest of the archive is still processed. The library cannot limit the time or memory the converter itself
+  with the reason `zu groß` (or `Gesamtmenge entpackter Daten überschreitet das Limit` when the work limit, not the byte cap, is
+  what refused it); the rest of the archive is still processed. A dropped output is charged to the work budget only up to what
+  could still have been retained, so a few oversize outputs do not starve later members. The output is charged only AFTER the
+  converter has materialized it: a converter that returns hundreds of MB allocates them transiently, so the host must bound the
+  converter's output size and run time itself. The library cannot limit the time or memory the converter itself
   uses, so keep enforcing a time and CPU limit (and a size limit of about 50 MB per converted member) inside `convert_member`.
 - **No re-entrancy:** a converter must not call `extract_zip_to_structure`, `extract_tar_to_structure` or `extract_email_to_structure` on
   its input. Such a call starts a fresh budget and a fresh depth counter, so it bypasses every shared limit.
@@ -140,6 +144,11 @@ top-level `.eml` raises `ValueError`, and a nested one becomes a stub carrying t
   `To:`/`Cc:` lists, `References:`, `X-` headers). Body text is only affected when a line there looks like a header field and is longer
   than its limit together with its continuation lines (for example a minified 190 KB line that starts with `Note:` is judged by the
   1 MiB rule). Long pretty-printed bodies and CSV bodies with many short lines pass.
+- a header group of a field the importer parses itself (same names as above) with more than 200 `;` characters (legitimate
+  `Content-Type`/`Content-Disposition` values have fewer than 20; an RFC 2231 filename split into 31 pieces has 31). The standard
+  library parses parameter lists in quadratic time, so the size limit alone does not bound the total cost over many parts;
+- more than 2 MiB of header groups of those parsed fields in the whole message (all parts together). Address lists and other
+  unparsed fields (`To:`, `Cc:`, `References:`, `X-`) are not counted here.
 
 **Other notes:**
 

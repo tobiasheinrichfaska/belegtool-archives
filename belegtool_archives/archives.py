@@ -61,9 +61,12 @@ def _convert(budget: "_Budget", content: bytes, name: str) -> io.BytesIO:
     delta = max(0, out.getbuffer().nbytes - len(content))
     if delta:
         fits = budget.fits(delta)
-        budget.take_work(min(delta, budget.max_bytes))  # an oversize output pays at most one byte cap of work
+        work_binding = not fits and not budget.would_exceed(delta)  # the byte cap alone would have allowed it
+        # An output that is dropped pays no more work than could have been retained at this moment, so a few
+        # oversize outputs cannot starve their legit siblings of work budget.
+        budget.take_work(min(delta, max(0, budget.bytes_remaining), max(0, budget.work_remaining)))
         if not fits:
-            raise _OutputTooLarge("zu groß")
+            raise _OutputTooLarge(_WORK_MSG if work_binding else "zu groß")
         budget.take_bytes(delta)
     return out
 
@@ -144,18 +147,30 @@ def _read_input(src: Any, top_level: bool, lenient: bool = False) -> bytes:
     cap = _input_cap() if top_level else None
     if isinstance(src, str):
         try:
-            st = os.stat(src)
+            # O_NONBLOCK: opening a FIFO swapped in after any earlier check must not block; the type is
+            # checked on the opened descriptor (no stat/open race).
+            fd = os.open(src, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
         except OSError as e:
             raise ValueError("Datei nicht gefunden oder nicht lesbar") from e
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError("Pfad ist keine reguläre Datei")
-        if cap is not None and st.st_size > cap:
-            raise _input_too_large()
         try:
-            with open(src, "rb") as f:
-                data = f.read() if cap is None else f.read(cap + 1)
-        except OSError as e:
-            raise ValueError("Datei nicht gefunden oder nicht lesbar") from e
+            try:
+                st = os.fstat(fd)
+            except OSError as e:
+                raise ValueError("Datei nicht gefunden oder nicht lesbar") from e
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("Pfad ist keine reguläre Datei")
+            if cap is not None and st.st_size > cap:
+                raise _input_too_large()
+            f = os.fdopen(fd, "rb")  # takes over fd; closed with f
+            fd = -1
+            try:
+                with f:
+                    data = f.read() if cap is None else f.read(cap + 1)
+            except OSError as e:
+                raise ValueError("Datei nicht gefunden oder nicht lesbar") from e
+        finally:
+            if fd >= 0:
+                os.close(fd)
     elif isinstance(src, (bytes, bytearray, memoryview)):
         data = src
     elif hasattr(src, "read"):
@@ -991,6 +1006,13 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
 _EML_MAX_HEADER_GROUP = 64 * 1024           # parsed fields: content-*, mime-version, subject, date, message-id
 _EML_MAX_OTHER_HEADER_GROUP = 1024 * 1024   # every other field
 _EML_PARSED_PREFIXES = (b"content-", b"mime-version", b"subject", b"date", b"message-id")
+# The stdlib structured-header parser is quadratic in the number of ';' parameters, and the per-group size cap does
+# not bound the TOTAL cost over many parts. Legit Content-Type/Disposition values have < 20 ';' (an RFC2231-split
+# 255-char filename about 10), so a parsed group above this is rejected; the summed size of all parsed groups of one
+# message is bounded as well.
+_EML_PARSED_FIRST = frozenset(p[0] for p in _EML_PARSED_PREFIXES)
+_EML_MAX_PARSED_SEMICOLONS = 200
+_EML_MAX_PARSED_TOTAL = 2 * 1024 * 1024
 # stdlib header start (field name = printable ASCII without ':'; anchored at a line start), then the rest of the line
 # and every following line that starts with space/tab. Linear: the group is consumed once, no nested backtracking.
 _RE_HEADER_GROUP = re.compile(
@@ -1002,12 +1024,22 @@ def _scan_eml_bytes(data: bytes) -> None:
     than its limit: ``_EML_MAX_HEADER_GROUP`` for fields we parse structurally, ``_EML_MAX_OTHER_HEADER_GROUP`` for
     all others; normal mails (long base64 bodies, long To:/References: lists, pretty-printed 7bit/8bit bodies,
     many short lines) pass."""
+    parsed_total = 0
     for m in _RE_HEADER_GROUP.finditer(data):
-        size = m.end() - m.start()
+        start = m.start()
+        size = m.end() - start
+        # the first byte rules out almost every short group before the (slower) prefix check
+        parsed = data[start] | 0x20 in _EML_PARSED_FIRST and m.group(1).lower().startswith(_EML_PARSED_PREFIXES)
+        if parsed:
+            parsed_total += size
+            if parsed_total > _EML_MAX_PARSED_TOTAL:
+                raise ValueError(
+                    f"E-Mail enthält zu viele Kopfzeilen mit strukturierten Feldern (> {_EML_MAX_PARSED_TOTAL // 1024} KiB)")
+            if size > 256 and data.count(b";", start, m.end()) > _EML_MAX_PARSED_SEMICOLONS:
+                raise ValueError(f"E-Mail enthält eine Kopfzeile mit zu vielen Parametern (> {_EML_MAX_PARSED_SEMICOLONS})")
         if size <= _EML_MAX_HEADER_GROUP:
             continue
-        limit = (_EML_MAX_HEADER_GROUP if m.group(1).lower().startswith(_EML_PARSED_PREFIXES)
-                 else _EML_MAX_OTHER_HEADER_GROUP)
+        limit = _EML_MAX_HEADER_GROUP if parsed else _EML_MAX_OTHER_HEADER_GROUP
         if size > limit:
             raise ValueError(f"E-Mail enthält einen zu langen Kopfzeilenblock (> {limit // 1024} KiB)")
 
