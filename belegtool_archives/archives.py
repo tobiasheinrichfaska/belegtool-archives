@@ -956,7 +956,13 @@ _CTYPE_EXT = {
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
     "application/zip": ".zip", "message/rfc822": ".eml", "audio/mpeg": ".mp3",
     "text/plain": ".txt", "text/html": ".html",
+    # R11-2: data-like text that is an attachment even without a name (machine text such as text/calendar stays out)
+    "text/csv": ".csv", "text/xml": ".xml", "text/markdown": ".md", "text/x-markdown": ".md",
+    "text/vcard": ".vcf", "text/x-vcard": ".vcf", "text/tab-separated-values": ".tsv",
 }
+_DATA_TEXT_TYPES = frozenset({"text/csv", "text/xml", "text/markdown", "text/x-markdown", "text/vcard", "text/x-vcard",
+                              "text/tab-separated-values"})
+_PLACEHOLDER_MESSAGE_TYPES = frozenset({"message/partial", "message/external-body"})   # unnamed: a visible "not supported" entry
 _MAGIC_EXT = ((b"%PDF", ".pdf"), (b"\xff\xd8\xff", ".jpg"), (b"\x89PNG\r\n\x1a\n", ".png"))
 # Signature / encryption control parts of S/MIME and PGP/MIME: no payload of their own (a NAMED one is still listed).
 _CONTROL_TYPES = frozenset({"application/pgp-signature", "application/pgp-encrypted",
@@ -1004,10 +1010,12 @@ def _unnamed_body(msg):
     return None
 
 
-def _extra_text_parts(part, body_part, depth=0):
+def _extra_text_parts(part, body_part, depth=0, deep=None):
     """R10-2a: unnamed text parts that are NOT the body and NOT an alternative of it (Apple Mail: text / inline PDF / text;
     a second ``multipart/alternative`` group contributes its preferred text). Machine text (calendar, headers ...) stays out."""
     if depth > _MAX_TEXT_DEPTH:
+        if deep is not None:
+            deep.append(part)                               # R11-2: the caller says so if text hides below the search depth
         return []
     if part.get_content_maintype() != "multipart":
         return [part] if part is not body_part and _text_leaves(part) else []
@@ -1021,8 +1029,18 @@ def _extra_text_parts(part, body_part, depth=0):
         return [_unnamed_body(part)]
     found = []
     for sub in subs:
-        found.extend(_extra_text_parts(sub, body_part, depth + 1))
+        found.extend(_extra_text_parts(sub, body_part, depth + 1, deep))
     return found
+
+
+def _has_hidden_text(root) -> bool:
+    """R11-2: does an unnamed, non-blank html/plain/rtf leaf hide in a subtree below the text search depth?"""
+    try:
+        return any(p.get_content_maintype() != "multipart" and p.get_content_type() in _BODY_TYPES
+                   and p.get_content_disposition() != "attachment" and not _filename_of(p) and _text_of(p).strip()
+                   for p in root.walk())
+    except Exception:
+        return True                                          # unreadable: better a placeholder than silence
 
 
 def _contains(part, target, depth=0):
@@ -1211,9 +1229,12 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         try:
             if body_part is not None and _filename_of(body_part):
                 body_part = _unnamed_body(msg) or body_part    # R10-2c: an inline file named r.html is not "the body"
-            extra_parts = [p for p in _extra_text_parts(msg, body_part) if p is not None and _text_of(p).strip()]
+            deep_roots: List[Any] = []
+            extra_parts = [p for p in _extra_text_parts(msg, body_part, 0, deep_roots) if p is not None and _text_of(p).strip()]
+            deep_text = any(_has_hidden_text(r) for r in deep_roots)
         except Exception:
             extra_parts = []
+            deep_text = False
         extra_no = {id(p): i + 2 for i, p in enumerate(extra_parts[:_MAX_EXTRA_TEXTS])}
         if not body_part:
             logger.warning("Kein Body gefunden")
@@ -1234,6 +1255,9 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         if len(extra_parts) > _MAX_EXTRA_TEXTS and budget.can_take_member():
             budget.take_member()
             out.append(_not_importable("Weitere Textteile", reason="Limit überschritten"))
+        if deep_text and budget.can_take_member():          # R11-2: text below the search depth is reported, not dropped
+            budget.take_member()
+            out.append(_not_importable("Tief verschachtelte Textteile", reason="zu tief verschachtelt"))
 
         taken = set()                    # lower-cased names a generated entry must not take: generated ones + real part names
         counters: Dict[str, int] = {}    # per extension: the last number tried ("Anhang.pdf" = 1, "Anhang 2.pdf" = 2, ...)
@@ -1333,10 +1357,11 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             # payload; so is an image that is neither inline nor referenced. Only the control parts of signatures and
             # PGP/MIME (no payload of their own) stay out; an EMPTY unnamed part leaves no entry at all.
             loose = not explicit and ctype not in _CONTROL_TYPES and (
-                maintype not in ("text", "image", "multipart", "message") or (maintype == "image" and "inline" not in disp and not cid))
+                maintype not in ("text", "image", "multipart", "message") or ctype in _DATA_TEXT_TYPES
+                or ctype in _PLACEHOLDER_MESSAGE_TYPES or (maintype == "image" and "inline" not in disp and not cid))
             if explicit or loose:
                 content = part.get_payload(decode=True)
-                if not content and loose:
+                if not content and loose and maintype != "message":
                     return                                  # an empty/undecodable unnamed part leaves no entry (and uses up no name)
                 if not fname or "." not in fname:
                     ext = _CTYPE_EXT.get(ctype) or next((e for sig, e in _MAGIC_EXT if (content or b"").startswith(sig)), "")
@@ -1357,9 +1382,11 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     out.append(_not_importable(fname, reason="Inhalt nicht dekodierbar"))
             elif maintype == "image":
                 if "inline" in disp or cid:
-                    fname = fname or f"Bild_{cid or 'inline'}.png"
                     content = part.get_payload(decode=True)
                     if content:
+                        if not fname:                  # R11-3: the extension follows the CONTENT (the host checks the bytes)
+                            sniffed = next((e for sig, e in _MAGIC_EXT if content.startswith(sig)), None)
+                            fname = f"Bild_{cid or 'inline'}{sniffed or _CTYPE_EXT.get(ctype) or '.png'}"
                         _add_bytes(content, fname)
 
         # Anhänge + eingebettete Bilder — walk() durchläuft auch verschachtelte MIME-Strukturen

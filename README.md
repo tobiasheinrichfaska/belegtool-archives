@@ -22,14 +22,19 @@ host application. Origin: split out with its full history from DigitalerUnterlag
     `multipart/*` is a container.
   - A binary leaf (`application/*`, `audio/*`, `video/*`, other) **without a filename and without a disposition** (a python `MIMEApplication`
     without `add_header`, a PDF inline in `multipart/related` with only a Content-ID, a single-part PDF mail) is an attachment named
-    `Anhang.<ext>` (extension from the content type, else from the first bytes; `Anhang 2.pdf`, ... for further ones; a `Content-Description`
-    that looks like a file name is used instead). A bare image (not inline, no Content-ID, no name) is treated the same.
+    `Anhang.<ext>` (extension from the content type, else from the first bytes; `Anhang 2.pdf`, ... for further ones, numbered per extension;
+    a `Content-Description` that looks like a file name is used instead). A generated name never equals the name of a real attachment of the
+    same mail (compared case-insensitively, whichever comes first). A bare image (not inline, no Content-ID, no name) is treated the same, and so
+    is unnamed data text (`text/csv`, `text/xml`, `text/markdown`, `text/vcard`, `text/x-vcard`, `text/tab-separated-values`: `Anhang.csv`, ...).
+    An unnamed `message/partial` or `message/external-body` is listed as „nicht importierbar (Nachrichtenteil nicht unterstützt)“.
+    An inline image with a Content-ID but no filename is `Bild_<cid>.<ext>`, the extension taken from the image bytes (else the content type).
     Stay out: the control parts of S/MIME and PGP/MIME (`pkcs7-signature`, `pgp-signature`, `pgp-encrypted`; a *named* one such as
     `smime.p7s` is still listed), empty unnamed parts, `multipart/alternative` alternatives, DSN/MDN machinery (`message/delivery-status`, ...).
   - Text: the body is the preferred *unnamed* text part (html, then plain). **Further** unnamed `text/plain|html|rtf` parts that are not an
     alternative of the body (Apple Mail's text / inline PDF / text; the preferred part of a second `multipart/alternative` group; a list
     footer) become extra entries `<body name> (Teil 2).txt`, `(Teil 3)`, ... Blank text and machine text (`text/calendar`,
-    `text/rfc822-headers`, ... without a filename) stay out.
+    `text/rfc822-headers`, other unknown `text/*` without a filename) stay out. Text parts nested deeper than the search depth (40 levels) are not
+    imported; if one of them holds text, a single entry „Tief verschachtelte Textteile – nicht importierbar (zu tief verschachtelt)“ says so.
   - A named attachment whose non-empty payload does not decode (invalid base64) leaves a `... – nicht importierbar (Inhalt nicht dekodierbar)`
     entry; a truly empty one stays silent.
 

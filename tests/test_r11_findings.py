@@ -88,3 +88,105 @@ def test_many_generated_names_next_to_many_real_ones_stay_unique_and_fast():
     got = atts(mp(b"mixed", [BODY] + gens + reals))
     assert time.perf_counter() - t < 10
     assert len(got) == 300 and len({g.lower() for g in got}) == 300, len(got)
+
+
+# ------------------------------------------------------------------ R11-2: unnamed payloads never vanish silently
+import pytest
+
+
+@pytest.mark.parametrize("ctype,ext", [
+    (b"text/csv", ".csv"), (b"text/xml", ".xml"), (b"text/markdown", ".md"), (b"text/x-vcard", ".vcf"), (b"text/vcard", ".vcf"),
+    (b"text/tab-separated-values", ".tsv"),
+])
+def test_unnamed_data_text_becomes_an_attachment(ctype, ext):
+    raw = mp(b"mixed", [BODY, part(ctype, b"", b"a,b\r\n1,2")])
+    assert atts(raw) == ["Anhang" + ext]
+
+
+def test_single_part_csv_mail_keeps_its_payload():
+    raw = H + b"Content-Type: text/csv\r\n\r\na,b\r\n1,2\r\n"
+    assert "Anhang.csv" in [n.split(" – ")[0] for n in names(raw)]
+
+
+@pytest.mark.parametrize("ctype", [b"text/calendar", b"text/rfc822-headers", b"text/x-unknown-machine"])
+def test_machine_text_stays_out(ctype):
+    assert atts(mp(b"mixed", [BODY, part(ctype, b"", b"BEGIN:VCALENDAR")])) == []
+
+
+def test_empty_unnamed_csv_leaves_no_entry():
+    assert atts(mp(b"mixed", [BODY, part(b"text/csv", b"", b"")])) == []
+
+
+def test_unnamed_csv_numbers_per_extension_next_to_other_generated_names():
+    raw = mp(b"mixed", [BODY, part(b"text/csv", b"", b"a"), part(b"application/pdf", b"", PDF64, b"base64"), part(b"text/csv", b"", b"b")])
+    assert atts(raw) == ["Anhang.csv", "Anhang.pdf", "Anhang 2.csv"]
+
+
+def _deep(levels, leaf):
+    inner = leaf
+    for i in range(levels, 0, -1):
+        b = b"N%d" % i
+        inner = b"Content-Type: multipart/mixed; boundary=" + b + b"\r\n\r\n--" + b + b"\r\n" + inner + b"--" + b + b"--\r\n"
+    return inner
+
+
+def test_a_text_leaf_beyond_the_depth_limit_leaves_a_placeholder():
+    k = archives._MAX_TEXT_DEPTH
+    raw = mp(b"mixed", [BODY, _deep(k + 5, part(b"text/plain", b"", b"DEEP"))])
+    got = atts(raw)
+    assert got and "zu tief verschachtelt" in " ".join(n for n in names(raw)), names(raw)
+    assert len(got) == 1
+
+
+def test_deep_attachments_without_text_cause_no_placeholder():
+    k = archives._MAX_TEXT_DEPTH
+    raw = mp(b"mixed", [BODY, _deep(k + 5, part(b"application/pdf", b"Content-Disposition: attachment; filename=a.pdf", PDF64, b"base64"))])
+    assert atts(raw) == ["a.pdf"]
+
+
+def test_blank_deep_text_leaves_no_placeholder():
+    k = archives._MAX_TEXT_DEPTH
+    assert atts(mp(b"mixed", [BODY, _deep(k + 5, part(b"text/plain", b"", b"  "))])) == []
+
+
+def test_many_deep_text_leaves_give_one_placeholder_and_stay_fast():
+    k = archives._MAX_TEXT_DEPTH
+    deep = _deep(k + 2, part(b"text/plain", b"", b"DEEP"))
+    t = time.perf_counter()
+    got = atts(mp(b"mixed", [BODY] + [deep] * 300))
+    assert time.perf_counter() - t < 10
+    assert len(got) == 1, got
+
+
+@pytest.mark.parametrize("ctype", [b"message/partial", b"message/external-body"])
+def test_unnamed_message_parts_leave_a_visible_placeholder(ctype):
+    got = names(mp(b"mixed", [BODY, part(ctype, b"", b"Content-Type: text/plain\r\n\r\nx")]))
+    assert any("nicht importierbar" in n and "Nachrichtenteil" in n for n in got), got
+
+
+def test_delivery_status_machinery_stays_out():
+    got = atts(mp(b"mixed", [BODY, part(b"message/delivery-status", b"", b"Reporting-MTA: dns; x")]))
+    assert got == []
+
+
+# ------------------------------------------------------------------ R11-3: Bild_<cid> takes its extension from the content
+JPEG64 = b"/9j/4AAQSkZJRg=="
+PNG64 = b"iVBORw0KGgoAAAA="
+
+
+def _cid_image(ctype, b64):
+    return part(ctype, b"Content-ID: <logo>\r\nContent-Disposition: inline", b64, b"base64")
+
+
+@pytest.mark.parametrize("ctype,b64,expected", [
+    (b"image/jpeg", JPEG64, "Bild_logo.jpg"), (b"image/png", PNG64, "Bild_logo.png"), (b"image/gif", b"R0lGODlhAQABAA==", "Bild_logo.gif"),
+    (b"image/png", JPEG64, "Bild_logo.jpg"),                               # mislabelled: the bytes decide (the host gate checks them)
+    (b"image/x-unknown", b"QUJD", "Bild_logo.png"),                         # nothing known: the former default
+])
+def test_inline_cid_image_without_a_name_gets_the_extension_of_its_content(ctype, b64, expected):
+    assert atts(mp(b"related", [BODY, _cid_image(ctype, b64)])) == [expected]
+
+
+def test_inline_image_without_cid_and_name_is_named_bild_inline_with_its_extension():
+    raw = mp(b"related", [BODY, part(b"image/jpeg", b"Content-Disposition: inline", JPEG64, b"base64")])
+    assert atts(raw) == ["Bild_inline.jpg"]
