@@ -302,6 +302,11 @@ def _is_nestable(name: str) -> bool:
     return os.path.splitext(name or "")[1].lower() in _NESTABLE_EXTS
 
 
+# Nameless mail parts of these types carry no document (signature / delivery report): skipped silently.
+_TECHNICAL_CTYPES = frozenset({
+    "application/pgp-signature", "application/pkcs7-signature", "application/x-pkcs7-signature",
+    "message/delivery-status", "message/disposition-notification", "message/feedback-report"})
+
 # Content type -> file extension for mail parts (nameless parts, CID/inline images, no-dot names).
 _CTYPE_EXT = {
     "application/pdf": ".pdf", "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/pjpeg": ".jpg",
@@ -353,7 +358,11 @@ class _InvalidPdf(ValueError):
 
 
 def _check_pdf(data: io.BytesIO) -> io.BytesIO:
-    if not data.getvalue().strip().startswith(b"%PDF"):
+    # '%PDF' anywhere in the first KB (BOM / leading junk allowed, like PDF readers); only the head
+    # is copied, never the whole buffer.
+    with data.getbuffer() as buf:
+        ok = bytes(buf[:1024]).find(b"%PDF") >= 0
+    if not ok:
         raise _InvalidPdf("PDF-Inhalt ungültig")
     return data
 
@@ -472,10 +481,52 @@ class _MemberNamer:
         return folders, uniq(_safe_leaf_name(base, "_"))
 
 
+def _sibling_key(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+class _Siblings(list):
+    """Children list of one parent that indexes its names (NFC+casefold) so sibling names stay
+    unique in O(1) per insert: ``keys`` = every claimed name, ``plain`` = merge-target folders
+    (also under the name they were first requested with, after a rename)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.keys: set = set()
+        self.plain: Dict[str, Dict[str, Any]] = {}
+
+
+def _claim_name(children: List[Dict[str, Any]], name: str, leaf: bool) -> str:
+    """A name free among the siblings (second arrival gets ' (2)'; leaves keep their extension)."""
+    keys = children.keys if isinstance(children, _Siblings) else {_sibling_key(c.get("name", "")) for c in children}
+    cand, i = name, 1
+    while _sibling_key(cand) in keys:
+        i += 1
+        if leaf:
+            stem, ext = os.path.splitext(_cap_name(name, len(f" ({i})")))
+            cand = f"{stem} ({i}){ext}"
+        else:
+            cand = f"{name} ({i})"
+    if isinstance(children, _Siblings):
+        children.keys.add(_sibling_key(cand))
+    return cand
+
+
 def _ensure_folder(children: List[Dict[str, Any]], folder_name: str) -> Dict[str, Any]:
     """Find an existing PLAIN folder dict named ``folder_name`` in ``children`` (so siblings
-    merge under one folder), else create and append one. Nested-container nodes are never
-    merge targets: a colliding folder gets a distinct name ('x.zip (2)'). Returns the folder."""
+    merge under one folder), else create and append one. Nested-container nodes and leaves are
+    never merge targets: a colliding folder gets a distinct name ('x.zip (2)'), whichever of the
+    two arrived first. Returns the folder."""
+    if isinstance(children, _Siblings):
+        found = children.plain.get(_sibling_key(folder_name))
+        if found is not None:
+            return found
+        name = _claim_name(children, folder_name, False)
+        folder = {"name": name, "children": _Siblings()}
+        children.append(folder)
+        children.plain[_sibling_key(folder_name)] = folder
+        children.plain[_sibling_key(name)] = folder
+        return folder
     name = folder_name
     i = 1
     while True:
@@ -495,10 +546,13 @@ def _insert_by_path(root_children: List[Dict[str, Any]], folder_parts: List[str]
                     node: Dict[str, Any]) -> None:
     """Place ``node`` under the nested folders named by ``folder_parts`` (created /
     merged on demand), so an archive's own subfolders become real folder nodes
-    instead of a path baked into the leaf name."""
+    instead of a path baked into the leaf name. The node's name is made unique among its
+    siblings (folders, containers and leaves alike)."""
     cur = root_children
     for part in folder_parts:
         cur = _ensure_folder(cur, part)["children"]
+    if isinstance(cur, _Siblings):
+        node["name"] = _claim_name(cur, node["name"], "content" in node)
     cur.append(node)
 
 
@@ -510,10 +564,12 @@ def _declared_zip_entries(data: bytes) -> Optional[int]:
     if i < 0 or i + 22 > len(data):
         return None
     total = struct.unpack_from("<H", data, i + 10)[0]
-    if total == 0xFFFF and i >= 20 and data[i - 20:i - 16] == b"PK\x06\x07":
+    # CPython's zipfile uses the zip64 record whenever a zip64 locator sits right before the EOCD,
+    # whatever the classic count says: so do we (the larger of both is the declared count).
+    if i >= 20 and data[i - 20:i - 16] == b"PK\x06\x07":
         rec = struct.unpack_from("<Q", data, i - 20 + 8)[0]  # offset of the zip64 EOCD record
         if 0 <= rec <= len(data) - 56 and data[rec:rec + 4] == b"PK\x06\x06":
-            total = struct.unpack_from("<Q", data, rec + 32)[0]
+            total = max(total, struct.unpack_from("<Q", data, rec + 32)[0])
     return total
 
 
@@ -521,7 +577,7 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                              _depth: int = 0, _budget: Optional["_Budget"] = None,
                              _folder_depth: int = 0,
                              convert_member: Optional[ConvertMember] = None) -> List[Dict[str, Any]]:
-    result = []
+    result = _Siblings()
     budget = _budget_for(_budget, convert_member)
 
     namer = _MemberNamer()
@@ -759,7 +815,7 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                              _folder_depth: int = 0,
                              convert_member: Optional[ConvertMember] = None) -> List[Dict[str, Any]]:
     import tarfile
-    result = []
+    result = _Siblings()
     budget = _budget_for(_budget, convert_member)
 
     namer = _MemberNamer()
@@ -912,11 +968,16 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 budget.take_member()
             out.append(_not_importable(name, reason=reason))
 
+        room = budget.read_room
+        work_bound = budget.work_bound
         try:
-            body = message.main_body(cap=budget.read_room)
+            body = message.main_body(cap=room)
         except msg_reader.MsgTooLarge:
             body = None
-            _counted_stub(base_name, "zu groß")
+            # The failed read did decode up to the cap: charge that (bounded by the remaining work),
+            # else repeated oversized bodies cost nothing.
+            budget.take_work(min(max(0, room), max(0, budget.work_remaining)))
+            _counted_stub(base_name, _WORK_MSG if work_bound else "zu groß")
         if body:
             ext, body_bytes = body
             budget.take_work(len(body_bytes) + (getattr(message, "rtf_size", lambda: 0)() if ext != ".rtf" else 0))
@@ -990,7 +1051,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         # Cheap pre-scan BEFORE the MIME tree is built: every part costs a boundary line
         # ('--...'); 100k parts are 0.5 MB of input but ~45 s of parsing.
         max_boundaries = 20 * budget.max_members
-        if data.count(b"\n--") + data.startswith(b"--") > max_boundaries:
+        # The parser splits lines on '\n', '\r' and '\r\n': count '\n--' and '\r--' ('\r\n--' has no '\r--').
+        if data.count(b"\n--") + data.count(b"\r--") + data.startswith(b"--") > max_boundaries:
             raise ValueError(f"E-Mail enthält zu viele Teile (> {max_boundaries})")
         try:
             msg = BytesParser(policy=policy.default).parsebytes(data)
@@ -1094,6 +1156,10 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             # Anhänge + eingebettete Bilder
             for part in _leaves(msg):
                 if part is body_part:
+                    continue
+                # Content-free technical parts (signatures, delivery reports) without a file name
+                # are no documents: no stub, no member.
+                if not part.get_filename() and part.get_content_type() in _TECHNICAL_CTYPES:
                     continue
                 if not budget.can_take_member():
                     result.append(_not_importable("Weitere Teile", reason="Limit überschritten"))

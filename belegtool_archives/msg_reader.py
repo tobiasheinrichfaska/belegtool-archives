@@ -400,13 +400,27 @@ class MsgMessage:
         ``cap`` (bytes) bounds every body read/decompression of this call (never above the module constants);
         exceeding it raises :class:`MsgTooLarge` before the stream is loaded."""
         self._cache["_cap"] = cap
+        too_large = False
         try:
-            if self.html_body:
-                return ".html", self.html_body
-            if self.text_body:
-                return ".txt", self.text_body.encode("utf-8")
-            if self.rtf_body:
-                return ".rtf", self.rtf_body
+            # Each candidate on its own: an oversized one must not hide a smaller usable one.
+            for kind in ("html", "text", "rtf"):
+                try:
+                    if kind == "html":
+                        body = self.html_body
+                        if body:
+                            return ".html", body
+                    elif kind == "text":
+                        body = self.text_body
+                        if body:
+                            return ".txt", body.encode("utf-8")
+                    else:
+                        body = self.rtf_body
+                        if body:
+                            return ".rtf", body
+                except MsgTooLarge:
+                    too_large = True
+            if too_large:
+                raise MsgTooLarge("Stream größer als erlaubt")
             return None
         finally:
             self._cache.pop("_cap", None)
