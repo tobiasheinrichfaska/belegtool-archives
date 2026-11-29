@@ -22,6 +22,7 @@ from typing import Iterator, List, Optional, Tuple
 try:  # optional extra "msg": without it .msg degrades to "nicht importierbar"
     import olefile
     import compressed_rtf
+    from compressed_rtf.crc32 import crc32 as _lzfu_crc32  # the CRC the library (and every earlier version) checks
     AVAILABLE = True
 except ImportError:  # pragma: no cover - exercised by test_msg_optional
     olefile = None
@@ -35,6 +36,8 @@ from . import rtf_deencap
 MAX_BODY_BYTES = 64 * 1024 * 1024
 #: Compressed RTF may inflate ~8x; bound its (compressed) input so the output stays far below the bomb cap.
 MAX_RTF_BYTES = 32 * 1024 * 1024
+#: Largest RTF the decompressor produces. Enforced WHILE decoding, so a lying ``raw_size`` header cannot bypass it.
+MAX_RTF_OUTPUT_BYTES = 32 * 1024 * 1024
 
 _UNSENT = 0x8                      # PidTagMessageFlags MSGFLAG_UNSENT
 _STORE_UNICODE_OK = 0x00040000     # PidTagStoreSupportMask
@@ -49,6 +52,70 @@ class MsgError(ValueError):
 
 class MsgTooLarge(MsgError):
     """A stream is larger than the caller allows."""
+
+
+# LZFu dictionary preset of MS-OXRTFCP 2.1.3.1 (the 207 bytes before the first free slot); same as compressed_rtf.
+_LZFU_INIT_DICT = (b'{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\fnil \\froman \\fswiss \\fmodern \\fscript \\fdecor '
+                   b'MS Sans SerifSymbolArialTimes New RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par \\pard\\plain\\f0'
+                   b'\\fs20\\b\\i\\u\\tab\\tx')
+_LZFU_DICT_SIZE = 4096
+
+
+def _lzfu_decompress(data: bytes, cap: int) -> bytes:
+    """Decompress a PidTagRtfCompressed container (LZFu or MELA, MS-OXRTFCP). Same results as
+    ``compressed_rtf.decompress`` for valid input, but the output is bounded by ``cap``: the header's ``raw_size``
+    is checked first, and the decoder raises :class:`MsgTooLarge` as soon as the output would exceed ``cap``
+    (a bomb cannot expand past it, whatever the header claims)."""
+    if len(data) < 16:
+        raise MsgError("RTF-Container zu kurz")
+    comp_size, raw_size, kind, crc = struct.unpack_from("<II4sI", data, 0)
+    if raw_size > cap:
+        raise MsgTooLarge("RTF größer als erlaubt")
+    n = comp_size - 12
+    body = data[16:] if n < 0 else data[16:16 + n]      # like BytesIO.read(negative): the rest of the data
+    if kind == b"MELA":
+        if crc != 0:
+            raise MsgError("RTF-Container: CRC ungültig")
+        return body[:raw_size]
+    if kind != b"LZFu":
+        raise MsgError("RTF-Container: unbekannte Kompression")
+    if _lzfu_crc32(body) != crc:
+        raise MsgError("RTF-Container: CRC ungültig")
+
+    dic = bytearray(_LZFU_INIT_DICT) + b" " * (_LZFU_DICT_SIZE - len(_LZFU_INIT_DICT))
+    write = len(_LZFU_INIT_DICT)
+    out = bytearray()
+    i = 0
+    while i < len(body):
+        control = body[i]
+        i += 1
+        for bit in range(8):                               # LSB first; 1 = 16-bit reference, 0 = literal byte
+            if control >> bit & 1:
+                if i + 2 > len(body):
+                    return bytes(out)                       # truncated: keep what was decoded
+                token = (body[i] << 8) | body[i + 1]
+                i += 2
+                offset, length = (token >> 4) & 0xFFF, token & 0xF
+                if offset == write:                         # end marker
+                    return bytes(out)
+                for step in range(length + 2):
+                    if len(out) >= cap:
+                        raise MsgTooLarge("RTF größer als erlaubt")
+                    ch = dic[(offset + step) % _LZFU_DICT_SIZE]
+                    out.append(ch)
+                    dic[write] = ch
+                    write = (write + 1) % _LZFU_DICT_SIZE
+            else:
+                if i >= len(body):
+                    return bytes(out)
+                if len(out) >= cap:
+                    raise MsgTooLarge("RTF größer als erlaubt")
+                ch = body[i]
+                i += 1
+                out.append(ch)
+                dic[write] = ch
+                write = (write + 1) % _LZFU_DICT_SIZE
+    return bytes(out)
 
 
 def _codec_for(codepage: int) -> str:
@@ -101,8 +168,8 @@ class MsgAttachment:
         data_path = self._path + ["__substg1.0_37010102"]
         emb_path = self._path + ["__substg1.0_3701000D"]
         self.kind, self.reason, self.size = "unsupported", "", 0
-        if ole.exists(data_path):
-            self.kind, self.size = "data", ole.get_size(data_path)
+        if ole.exists(data_path) and ole.get_type(data_path) == olefile.STGTY_STREAM:
+            self.kind, self.size = "data", ole.get_size(data_path)   # a storage of that name is no data (no size)
         elif ole.exists(emb_path) and ole.get_type(emb_path) == olefile.STGTY_STORAGE:
             if self._method == 5 or ole.exists(emb_path + ["__properties_version1.0"]):
                 self.kind = "embedded"
@@ -114,6 +181,15 @@ class MsgAttachment:
             self.reason = "Web-Verweis nicht unterstützt"
         else:
             self.reason = "Anhang ohne Daten"
+
+    @classmethod
+    def _unreadable(cls, owner: "MsgMessage", storage: str) -> "MsgAttachment":
+        """Placeholder for an attachment storage whose properties cannot be read: never data, never embedded."""
+        att = cls.__new__(cls)
+        att._owner, att._path, att._method = owner, owner._prefix + [storage], 0
+        att.long_name = att.short_name = att.display_name = att.content_id = None
+        att.kind, att.reason, att.size = "unsupported", "Anhang nicht lesbar", 0
+        return att
 
     @property
     def name(self) -> str:
@@ -148,9 +224,13 @@ class MsgMessage:
         ole = self._ole
         if not ole.exists(path) or ole.get_type(path) != olefile.STGTY_STREAM:
             return None
-        if cap is not None and ole.get_size(path) > cap:
+        declared = ole.get_size(path)
+        if cap is not None and declared > cap:
             raise MsgTooLarge("Stream größer als erlaubt")
-        return ole.openstream(path).read()
+        data = ole.openstream(path).read()
+        if len(data) != declared:                     # broken FAT chain: olefile returns the sectors it found
+            raise MsgError("Stream abgeschnitten")
+        return data
 
     def _stream(self, name: str, cap: Optional[int] = -1) -> Optional[bytes]:
         return self._stream_path(self._prefix + [name], MAX_BODY_BYTES if cap == -1 else cap)
@@ -182,7 +262,12 @@ class MsgMessage:
         uni, ansi = (base[:-1] + [base[-1] + "001F"]), (base[:-1] + [base[-1] + "001E"])
         order = (uni, ansi) if self.strings_unicode else (ansi, uni)
         for p in order:                               # the other type is a fallback for sloppy writers
-            raw = self._stream_path(p, cap=MAX_BODY_BYTES)
+            try:
+                raw = self._stream_path(p, cap=MAX_BODY_BYTES)
+            except MsgTooLarge:
+                raise
+            except MsgError:                          # truncated stream: never decode a partial string
+                raw = None
             if raw is not None:
                 enc = "utf-16-le" if p is uni else self._encoding
                 return raw.decode(enc, "replace")
@@ -217,7 +302,7 @@ class MsgMessage:
             try:
                 raw = self._stream("__substg1.0_10090102", cap=MAX_RTF_BYTES)
                 if raw:
-                    value = compressed_rtf.decompress(raw)
+                    value = _lzfu_decompress(raw, MAX_RTF_OUTPUT_BYTES)
             except Exception:                         # bad CRC / truncated container: body just absent
                 value = None
             self._cache["rtf"] = value
@@ -249,7 +334,12 @@ class MsgMessage:
         """HTML body: the 0x1013 stream as stored (not re-coded); else HTML unwrapped from the RTF; else the
         plain text body turned into minimal HTML (same markup as before)."""
         if "html" not in self._cache:
-            html = self._stream("__substg1.0_10130102")
+            try:
+                html = self._stream("__substg1.0_10130102")
+            except MsgTooLarge:
+                raise
+            except MsgError:                          # truncated: treat as absent, fall back to text/RTF
+                html = None
             if html is None:
                 d = self._deencapsulated
                 if d and d[0] == "html":
@@ -282,7 +372,11 @@ class MsgMessage:
             if not name.startswith("__attach") or name in seen:
                 continue
             seen.add(name)
-            yield MsgAttachment(self, name)
+            try:
+                att = MsgAttachment(self, name)
+            except Exception:                         # one broken attachment must not take the whole message down
+                att = MsgAttachment._unreadable(self, name)
+            yield att
 
 
 def open_msg(data: bytes) -> MsgMessage:

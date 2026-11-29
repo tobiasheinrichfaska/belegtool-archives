@@ -81,6 +81,15 @@ _MAX_TOTAL_FOLDER_DEPTH = 120
 _NESTABLE_EXTS = {".zip", ".tar", ".tgz", ".eml", ".msg"}
 
 
+def _fmt_size(n: int) -> str:
+    """Human unit for limit messages (small test/host caps must not read "0 MB")."""
+    if n >= 1024 * 1024:
+        return f"{n // (1024 * 1024)} MB"
+    if n >= 1024:
+        return f"{n // 1024} KB"
+    return f"{n} Bytes"
+
+
 class _ArchiveTooLarge(ValueError):
     """Tatsächlich entpackte Archivgröße überschreitet das Limit (Bomben-Schutz).
     Eigener Typ, damit der Per-Member-Catch ihn nicht verschluckt."""
@@ -269,10 +278,12 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     f"ZIP-Archiv enthält zu viele Einträge ({len(members)} > {budget.max_members})."
                 )
             total_uncompressed = sum(info.file_size for info in members)
-            if total_uncompressed > budget.max_bytes:
+            if total_uncompressed > budget.bytes_remaining:
+                if total_uncompressed <= budget.max_bytes:
+                    budget.take_bytes(budget.bytes_remaining)  # remainder spent: no free retries
                 raise ValueError(
-                    f"ZIP-Archiv würde unkomprimiert {total_uncompressed // (1024*1024)} MB belegen "
-                    f"(Limit: {budget.max_bytes // (1024*1024)} MB)."
+                    f"ZIP-Archiv würde unkomprimiert {_fmt_size(total_uncompressed)} belegen "
+                    f"(Limit: {_fmt_size(budget.max_bytes)})."
                 )
 
             # Tatsächlich entpackte Bytes deckeln (shared budget) — die deklarierte
@@ -308,17 +319,31 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     # entry (earlier duplicates would import the wrong bytes).
                     with zf.open(info) as f:
                         remaining = budget.bytes_remaining
-                        content = f.read(remaining + 1)
-                        if len(content) > remaining:
-                            # Charge what was decoded BEFORE failing, so repeated nested
-                            # attempts cannot redo ~budget-sized work for free (the nested
-                            # caller degrades this error and carries on).
-                            budget.take_bytes(remaining)
+                        # Reserve BEFORE decoding: a member that fails mid-stream (bad CRC /
+                        # zlib error) must still count what it inflated, else nested zips of
+                        # corrupt members inflate far beyond the cap for free.
+                        reserve = min(info.file_size, remaining)
+                        budget.take_bytes(reserve)
+                        got = 0
+                        chunks = []
+                        try:
+                            while got <= remaining:
+                                chunk = f.read(min(1 << 16, remaining + 1 - got))
+                                if not chunk:
+                                    break
+                                chunks.append(chunk)
+                                got += len(chunk)
+                        except BaseException:
+                            budget.take_bytes(max(0, got - reserve))
+                            raise
+                        if got > remaining:
+                            budget.take_bytes(remaining - reserve)
                             raise _ArchiveTooLarge(
                                 f"ZIP-Archiv überschreitet beim Entpacken das Limit von "
-                                f"{budget.max_bytes // (1024 * 1024)} MB."
+                                f"{_fmt_size(budget.max_bytes)}."
                             )
-                        budget.take_bytes(len(content))
+                        budget.take_bytes(got - reserve)  # settle reservation to actual size
+                        content = b"".join(chunks)
                 except _ArchiveTooLarge:
                     raise
                 except Exception as e:
@@ -372,8 +397,8 @@ def _inflate_one_stream(dec, buf: bytes, room: int):
 
 
 def _inflate_tar_stream(data: bytes, budget: "_Budget") -> bytes:
-    """A gz/bz2/xz-compressed tar stream, inflated bounded and CHARGED to the
-    shared budget.
+    """A gz/bz2/xz-compressed tar stream, inflated bounded by the remaining
+    budget (charged only on failure; members are charged when read).
 
     ``tarfile.open`` with auto-detection walks the WHOLE stream in ``getmembers``
     BEFORE any declared-size pre-check can run — so the inflation itself must be
@@ -401,13 +426,15 @@ def _inflate_tar_stream(data: bytes, budget: "_Budget") -> bytes:
             budget.take_bytes(limit)  # charge the inflation work before failing
             raise _ArchiveTooLarge(
                 f"TAR-Archiv überschreitet beim Entpacken das Limit von "
-                f"{budget.max_bytes // (1024 * 1024)} MB.")
+                f"{_fmt_size(budget.max_bytes)}.")
         if truncated:
             raise ValueError("Ungültiges TAR-Archiv (unvollständig komprimiert)")
         buf = dec.unused_data
         if not buf or _tar_decompressor_factory(buf[:10]) is None:
             break  # drained (trailing bytes, if any, are the tar parser's problem)
-    budget.take_bytes(len(out))
+    # Success: NOT charged here — the members' content is charged once when read
+    # (charging the stream AND the members halved the effective cap). Only the
+    # failure path above charges the inflation work.
     return bytes(out)
 
 
@@ -444,10 +471,12 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     f"TAR-Archiv enthält zu viele Einträge ({len(file_members)} > {budget.max_members})."
                 )
             total_uncompressed = sum(m.size for m in file_members)
-            if total_uncompressed > budget.max_bytes:
+            if total_uncompressed > budget.bytes_remaining:
+                if total_uncompressed <= budget.max_bytes:
+                    budget.take_bytes(budget.bytes_remaining)  # remainder spent: no free retries
                 raise ValueError(
-                    f"TAR-Archiv würde unkomprimiert {total_uncompressed // (1024*1024)} MB belegen "
-                    f"(Limit: {budget.max_bytes // (1024*1024)} MB)."
+                    f"TAR-Archiv würde unkomprimiert {_fmt_size(total_uncompressed)} belegen "
+                    f"(Limit: {_fmt_size(budget.max_bytes)})."
                 )
 
             for member in file_members:
@@ -475,7 +504,7 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                         budget.take_bytes(remaining)
                         raise _ArchiveTooLarge(
                             f"TAR-Archiv überschreitet beim Entpacken das Limit von "
-                            f"{budget.max_bytes // (1024 * 1024)} MB."
+                            f"{_fmt_size(budget.max_bytes)}."
                         )
                     budget.take_bytes(len(content))
                     _insert_by_path(result, folders, _member_result(
@@ -653,10 +682,39 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 else:
                     result.append(_not_importable(file_name, reason="zu groß"))
 
-            # Anhänge + eingebettete Bilder — walk() durchläuft auch verschachtelte MIME-Strukturen
-            for part in msg.walk():
-                if part.get_content_maintype() == "multipart":
-                    continue
+            _ctype_ext = {
+                "application/pdf": ".pdf", "image/jpeg": ".jpg",
+                "image/png": ".png", "image/tiff": ".tif",
+                "application/msword": ".doc",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+                "application/zip": ".zip",
+                "message/rfc822": ".eml",
+                "text/plain": ".txt", "text/html": ".html",
+            }
+
+            def _leaves(p):
+                # Like walk(), but a message/rfc822 part is ONE leaf: its inner parts
+                # must not be flattened into the top level.
+                if p.get_content_maintype() == "multipart":
+                    for sub in p.iter_parts():
+                        yield from _leaves(sub)
+                else:
+                    yield p
+
+            def _add_leaf(content, fname: str) -> None:
+                budget.take_member()
+                if not content:  # zero-byte / undecodable: stub instead of vanishing
+                    result.append(_not_importable(fname, reason="leer"))
+                # Refuse before converting: an oversized part must not push the
+                # running total past the cap (mirrors the zip/tar early-abort).
+                elif budget.would_exceed(len(content)):
+                    result.append(_not_importable(fname, reason="zu groß"))
+                else:
+                    budget.take_bytes(len(content))
+                    result.append(_member_for_attachment(content, fname))
+
+            # Anhänge + eingebettete Bilder
+            for part in _leaves(msg):
                 if part is body_part:
                     continue
                 if not budget.can_take_member():
@@ -666,41 +724,30 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 disp = (part.get("Content-Disposition") or "").lower()
                 fname = part.get_filename()
                 maintype = part.get_content_maintype()
+                ctype = part.get_content_type()
 
-                if "attachment" in disp or (fname and "inline" not in disp):
+                if ctype == "message/rfc822":
+                    # Attached mail: hand the inner message over as a nested .eml container.
+                    inner = part.get_payload(0) if part.is_multipart() else None
+                    try:
+                        content = inner.as_bytes() if inner is not None else None
+                    except Exception:
+                        content = None
+                    if not fname:
+                        subj = str(inner["subject"] or "") if inner is not None else ""
+                        fname = (subj.strip().replace(":", "-").replace("/", "-") or "Anhang")
+                    if not fname.lower().endswith(".eml"):
+                        fname += ".eml"
+                    _add_leaf(content, fname)
+                elif "attachment" in disp or (fname and not (maintype == "image" and "inline" in disp)):
                     if not fname or "." not in fname:
-                        _ctype_ext = {
-                            "application/pdf": ".pdf", "image/jpeg": ".jpg",
-                            "image/png": ".png", "image/tiff": ".tif",
-                            "application/msword": ".doc",
-                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
-                            "application/zip": ".zip",
-                            "message/rfc822": ".eml",
-                            "text/plain": ".txt", "text/html": ".html",
-                        }.get(part.get_content_type(), "")
-                        fname = (fname or "Anhang") + _ctype_ext
-                    content = part.get_payload(decode=True)
-                    if content:
-                        budget.take_member()
-                        # Refuse before converting: an oversized part must not push the
-                        # running total past the cap (mirrors the zip/tar early-abort).
-                        if budget.would_exceed(len(content)):
-                            result.append(_not_importable(fname, reason="zu groß"))
-                        else:
-                            budget.take_bytes(len(content))
-                            result.append(_member_for_attachment(content, fname))
+                        fname = (fname or "Anhang") + _ctype_ext.get(ctype, "")
+                    _add_leaf(part.get_payload(decode=True), fname)
                 elif maintype == "image":
                     cid = (part.get("Content-ID") or "").strip("<>")
                     if "inline" in disp or cid:
                         fname = fname or f"Bild_{cid or 'inline'}.png"
-                        content = part.get_payload(decode=True)
-                        if content:
-                            budget.take_member()
-                            if budget.would_exceed(len(content)):
-                                result.append(_not_importable(fname, reason="zu groß"))
-                            else:
-                                budget.take_bytes(len(content))
-                                result.append(_member_for_attachment(content, fname))
+                        _add_leaf(part.get_payload(decode=True), fname)
         except Exception:
             logger.exception("[extract_email_to_structure] Ausnahme beim Parsen der EML:")
             result.append(_not_importable("Unbekannte E-Mail"))
