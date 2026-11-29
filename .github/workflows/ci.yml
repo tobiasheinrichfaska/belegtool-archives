@@ -25,6 +25,6 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e .[dev]
-      - run: python -m pytest
+      - run: python -X dev -W error -W error::ResourceWarning -m pytest
       - name: Import check (isolated mode)
         run: python -I -W error -X dev -c "import belegtool_archives"

@@ -54,6 +54,15 @@ archive: nothing partial is half-imported). Both are listed in the table.
 | `.msg` per file | `MAX_READ_BYTES` = 64 MiB read in total (bodies, properties and names; the same stream twice counts twice; attachment payloads are charged by the importer's byte budget instead) | `zu groß` |
 | `.msg` RTF | `MAX_RTF_BYTES` 4 MiB compressed, `MAX_RTF_RAW_BYTES` 8 MiB decompressed per body, `MAX_RTF_TOTAL_BYTES` 16 MiB over all messages of one file, `MAX_DEENCAP_BYTES` 4 MiB for the HTML de-encapsulation | larger RTF is handed over as a raw `.rtf` or degrades |
 
+Accepted, documented behaviour of the mail reader (audit round 6, no action taken):
+- **Python >= 3.12** (the CI matrix is 3.12-3.14, like the sibling packages and the host; 3.10/3.11 are no longer claimed).
+- **File names are not sanitised by this package.** `../x.pdf`, `\\` or `%00` in a mail attachment name pass through unchanged
+  (only zip/tar member *paths* are split into folders); the consuming application must clean names before touching a disk.
+  Unquoted junk after a name (`filename=a.pdf size=3`) is kept as part of the name; a quoted name is reduced to the quoted text.
+- **No part-count cap while a mail is parsed.** Parsing is the standard library's and costs about 15 us per empty part (about
+  0.25 ms for nested multiparts), linear in the mail size (100 000 empty parts: ~1.5 s). The 500-member budget applies to what is
+  *emitted*, not to what is parsed; bound the size of a mail before handing it over.
+
 Mail text is decoded with a strict ladder that never replaces characters: a byte-order mark first, then the charset label (and
 its aliases), UTF-8, cp1252, latin-1. A latin-1/ASCII-family label (`iso-8859-1`, `latin1`, `us-ascii`, ...) is tried as UTF-8, then
 cp1252, because Windows-1252 text under a latin-1 label is the commonest real mislabel; `iso-8859-15` is not part of that family.
