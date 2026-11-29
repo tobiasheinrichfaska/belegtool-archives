@@ -640,7 +640,7 @@ _LAX_MULTIPART = re.compile(r"\A[\s;,:]*multipart\s*(?:/\s*([A-Za-z0-9.+-]+))?",
 _BOUNDARY_NAME = re.compile(r"(?:^|[;,\s])boundary(\*\d*\*?)?\s*=\s*", re.IGNORECASE)
 _QUOTED = re.compile(r'"((?:[^"\\\r\n]|\\.){1,200})"')
 _TOKEN = re.compile(r'[^\s;,"]{1,200}')
-_SNIFF_LINE = re.compile(r"(?<![^\r\n])--([0-9A-Za-z'()+_,./:=?-][0-9A-Za-z'()+_,./:=? -]{0,68})[ \t]*(?=[\r\n]|\Z)")
+_SNIFF_LINE = re.compile(r"(?<![^\r\n])--([0-9A-Za-z'()+_,./:=?-][0-9A-Za-z'()+_,./:=? -]{0,71})[ \t]*(?=[\r\n]|\Z)")
 
 
 def _unfold(value: str) -> str:
