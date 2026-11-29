@@ -68,10 +68,13 @@ For hosts that inject `convert_member`:
 - **Result check:** the result must contain `%PDF` within its first 1024 bytes. Otherwise the member becomes a stub with the reason
   `PDF-Inhalt ungültig`. This applies to mail bodies too, and for them the reason is kept.
 - **Input budget:** the decoded bytes a member reads count against the byte budget of the whole import (500 MB, `BOMB_CAP_BYTES`), across
-  all nesting levels. The total of bytes read or inflated, which is never refunded, may reach 4 times that. This bounds what is read, not
-  what the converter produces.
-- **Output is not counted** and stays in the result tree. Enforce your own limit inside `convert_member`. The suggestion is at most 50 MB
-  per converted member and a total cap for the whole call.
+  all nesting levels. The total of bytes read or inflated, which is never refunded, may reach 4 times that.
+- **Output is charged:** the part of the converter's result that exceeds its input (the input is already charged) counts against the byte
+  budget and the work budget. A PDF passed through unchanged costs nothing extra. If the output does not fit, that member becomes a stub
+  with the reason `zu groß`; the rest of the archive is still processed. The library cannot limit the time or memory the converter itself
+  uses, so keep enforcing a time and CPU limit (and a size limit of about 50 MB per converted member) inside `convert_member`.
+- **No re-entrancy:** a converter must not call `extract_zip_to_structure`, `extract_tar_to_structure` or `extract_email_to_structure` on
+  its input. Such a call starts a fresh budget and a fresh depth counter, so it bypasses every shared limit.
 - **Untrusted input:** no external fetches, no macros or active content, and a time limit per conversion. The library enforces none of
   these.
 - **Top-level input:** capped at 1000 MB, twice the byte cap. A larger container is rejected with `ValueError('Container zu groß ...')`
@@ -131,14 +134,23 @@ For hosts that inject `convert_member`:
 top-level `.eml` raises `ValueError`, and a nested one becomes a stub carrying that message.
 
 - more than 20 times the member limit (10 000) lines that start with `--` (MIME boundaries);
-- more than 1000 `;` on one line (header parameter lists);
-- more than 5000 consecutive lines that start with a space or tab (folded header continuations);
-- more than 200 000 lines that average less than 16 bytes.
+- a header group longer than 64 KiB. A header group is a line that starts like a header field (`Name:`) plus all following lines that
+  start with a space or tab, however the value is folded. Body text is only affected when a line there looks like a header field and is
+  longer than 64 KiB together with its continuation lines (for example a minified 190 KB line that starts with `Note:`). Long pretty-printed
+  bodies and CSV bodies with many short lines pass.
 
 **Other notes:**
 
 - Attachments are read from MSG only up to the remaining budget. An attachment whose properties cannot be read is kept as data when its
   data stream is readable.
+- Tar: data after the first end-of-archive marker (a second tar appended, a tar + NUL block + tar) is not parsed. It shows up as the stub
+  `<Weitere Daten nach Archivende> – nicht importierbar (ignoriert)`; a pure NUL tail (block padding) does not.
+- MSG attachments: the MIME tag (`PR_ATTACH_MIME_TAG`, 0x370E) is used like the content type of an EML part, so `Rechnung` with MIME
+  `application/pdf` becomes `Rechnung.pdf` and `x.dat` with `application/zip` is opened.
+- Paths: a path argument must be a regular file (`ValueError('Pfad ist keine reguläre Datei')` for a FIFO or device); a missing file or a
+  directory is a `ValueError` too.
+- Names: a ZIP/TAR member named `.tar.gz`, `.tar.bz2` or `.tar.xz` becomes `_.tar.gz` etc. and is recursed, like `.zip` -> `_.zip`.
+- Logs contain constants and exception type names only, never names, subjects, payload or exception messages.
 - Tar: `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.tgz`, `.tbz`, `.tbz2` and `.txz` members are recursed like `.tar`. A bare `.gz` is not.
 
 ## Limits

@@ -108,44 +108,43 @@ HDR = b"From: a@b.de\r\nSubject: x\r\n"
 
 
 def test_too_many_semicolons_in_one_line_rejected():
-    raw = HDR + b"Content-Type: text/plain" + b";a=b" * 1500 + b"\r\n\r\nbody"
+    raw = HDR + b"Content-Type: text/plain" + b";a=b" * 20000 + b"\r\n\r\nbody"
     with pytest.raises(ValueError, match="E-Mail"):
         archives.extract_email_to_structure(raw)
 
 
 def test_long_folded_header_rejected():
-    raw = HDR + b"Subject: s\r\n" + b" f\r\n" * 5001 + b"\r\nbody"
+    raw = HDR + b"Subject: s\r\n" + b" f\r\n" * 25000 + b"\r\nbody"
     with pytest.raises(ValueError, match="E-Mail"):
         archives.extract_email_to_structure(raw)
 
 
 def test_whitespace_only_lines_rejected():
-    raw = HDR + b"\r\n" + b"  \r\n" * 6000
+    raw = HDR + b"  \r\n" * 30000 + b"\r\nbody"  # r11: whitespace-only continuation lines of a HEADER
     with pytest.raises(ValueError, match="E-Mail"):
         archives.extract_email_to_structure(raw)
 
 
-def test_many_tiny_lines_rejected():
-    raw = HDR + b"\r\n" + b"ab\n" * 250_000
-    with pytest.raises(ValueError, match="E-Mail"):
-        archives.extract_email_to_structure(raw)
+def test_many_tiny_body_lines_pass():
+    # r11: the short-lines rule is gone (it rejected legitimate CSV bodies); body lines are no header group
+    archives._scan_eml_bytes(HDR + b"\r\n" + b"ab\n" * 250_000)
 
 
 def test_hostile_nested_eml_degrades_to_a_stub():
-    raw = HDR + b"Subject: s\r\n" + b" f\r\n" * 5001 + b"\r\nbody"
+    raw = HDR + b"Subject: s\r\n" + b" f\r\n" * 25000 + b"\r\nbody"
     res = archives.extract_zip_to_structure(_zip([("m.eml", raw)]))
     assert "nicht importierbar" in res[0]["name"]
 
 
 def test_normal_big_mail_is_not_rejected():
     b64 = (b"A" * 76 + b"\r\n") * 270_000  # ~20 MB attachment
-    to = b"To: " + b",\r\n ".join(b"user%d@example.org, other%d@example.org" % (i, i) for i in range(3000)) + b"\r\n"
+    to = b"To: " + b",\r\n ".join(b"user%d@example.org, other%d@example.org" % (i, i) for i in range(1000)) + b"\r\n"
     raw = HDR + to + b"\r\n" + b64
     archives._scan_eml_bytes(raw)  # no exception
 
 
 def test_adversarial_runs_just_below_limit_pass_without_quadratic_blowup():
-    raw = (b"H: x\r\n" + b" cccccccccccccccccccc\r\n" * 4999) * 40
+    raw = (b"H: x\r\n" + b" cccccccccccccccccccc\r\n" * 2700) * 40
     archives._scan_eml_bytes(raw)
     raw = (b"X: a" + b";" * 999 + b"\r\n") * 400
     archives._scan_eml_bytes(raw)

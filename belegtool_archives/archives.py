@@ -25,6 +25,7 @@ import logging
 import mimetypes
 import os
 import re
+import stat
 import struct
 import unicodedata
 import zipfile
@@ -48,9 +49,23 @@ def _default_convert_member(content: bytes, name: str) -> io.BytesIO:
     return io.BytesIO(content)
 
 
+class _OutputTooLarge(ValueError):
+    """The converter's output does not fit the remaining budget: THIS member degrades to a stub."""
+
+
 def _convert(budget: "_Budget", content: bytes, name: str) -> io.BytesIO:
+    """Run the converter and charge the output that is retained in the result tree: the part beyond the input
+    (which is already charged), so a PDF passed through unchanged costs nothing extra. Work is charged either way."""
     out = (budget.convert_member or _default_convert_member)(content, name)
-    return out if isinstance(out, io.BytesIO) else io.BytesIO(out)
+    out = out if isinstance(out, io.BytesIO) else io.BytesIO(out)
+    delta = max(0, out.getbuffer().nbytes - len(content))
+    if delta:
+        fits = budget.fits(delta)
+        budget.take_work(min(delta, budget.max_bytes))  # an oversize output pays at most one byte cap of work
+        if not fits:
+            raise _OutputTooLarge("zu groß")
+        budget.take_bytes(delta)
+    return out
 
 
 def _not_importable(name: str, reason: str = "") -> Dict[str, Any]:
@@ -123,27 +138,39 @@ def _input_too_large() -> ValueError:
 
 def _read_input(src: Any, top_level: bool, lenient: bool = False) -> bytes:
     """Container bytes from a path, bytes or file-like. At the top level the input cap is
-    enforced BEFORE (path size, bytes length) or while (read at most cap+1) reading."""
+    enforced BEFORE (path size) or while (read at most cap+1) reading, and on the final ``bytes`` (so an object whose
+    ``__bytes__`` differs from its ``__len__`` cannot slip through). A path must be a regular file (a FIFO or device
+    would block forever); a missing file or directory is a ValueError too."""
     cap = _input_cap() if top_level else None
     if isinstance(src, str):
-        if cap is not None and os.path.getsize(src) > cap:
+        try:
+            st = os.stat(src)
+        except OSError as e:
+            raise ValueError("Datei nicht gefunden oder nicht lesbar") from e
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Pfad ist keine reguläre Datei")
+        if cap is not None and st.st_size > cap:
             raise _input_too_large()
-        with open(src, "rb") as f:
-            data = f.read() if cap is None else f.read(cap + 1)
+        try:
+            with open(src, "rb") as f:
+                data = f.read() if cap is None else f.read(cap + 1)
+        except OSError as e:
+            raise ValueError("Datei nicht gefunden oder nicht lesbar") from e
     elif isinstance(src, (bytes, bytearray, memoryview)):
         data = src
     elif hasattr(src, "read"):
         data = src.read() if cap is None else src.read(cap + 1)
-    elif lenient:
+    elif lenient and hasattr(src, "__bytes__"):
         data = src
     else:
         raise TypeError("Pfad, Bytes oder BytesIO erwartet")
-    if isinstance(data, (bytes, bytearray, memoryview)):
-        # len() of a memoryview counts items, not bytes: measure nbytes, then hand every
-        # downstream consumer plain bytes.
-        if cap is not None and memoryview(data).nbytes > cap:
+    if isinstance(data, (bytes, bytearray, memoryview)) or hasattr(data, "__bytes__"):
+        # Convert FIRST, then measure: len() of a memoryview counts items, and a bytes subclass may return
+        # something else from __bytes__ than its buffer holds. Every downstream consumer gets plain bytes.
+        data = bytes(data)
+        if cap is not None and len(data) > cap:
             raise _input_too_large()
-        return bytes(data)
+        return data
     if cap is not None and hasattr(data, "__len__") and len(data) > cap:
         raise _input_too_large()
     return data
@@ -161,7 +188,8 @@ def _cap_name(name: str, extra: int = 0) -> str:
 
 
 _RESERVED_DEVICE = re.compile(r"^(CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])$", re.IGNORECASE)
-_BARE_EXT = re.compile(r"^\.+([A-Za-z0-9]{1,10})$")
+# a bare extension, incl. the multi-part archive extensions that dispatch as containers ('.tar.gz' -> '_.tar.gz')
+_BARE_EXT = re.compile(r"^\.+((?i:tar\.(?:gz|bz2|xz))|[A-Za-z0-9]{1,10})$")
 _STRIP_CATEGORIES = {"Cc", "Cf", "Zl", "Zp"}
 
 
@@ -741,6 +769,7 @@ def _tar_decompressor_factory(head: bytes):
     return None
 
 
+_RE_NON_NUL = re.compile(rb"[^\0]")
 _STREAM_FEED = 1 << 16  # input fed per call: unused_data stays <= this, never the whole rest
 _MAX_TAR_STREAMS = 1000  # concatenated gzip/bz2/xz members per tar (pigz/pbzip2 use few)
 _STREAM_WORK_COST = 1024  # work charged per stream, so empty members are not free
@@ -940,6 +969,13 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
                     raise
                 except Exception as e:
                     _insert_by_path(result, folders, _not_importable(base, reason=str(e)))
+
+            # Data behind the first end-of-archive marker (a second tar appended, tar + NUL block + tar) is
+            # never parsed: say so instead of dropping it silently. A pure-NUL tail is normal block padding.
+            if _RE_NON_NUL.search(data, tf.offset) is not None:
+                if budget.can_take_member():
+                    budget.take_member()
+                result.append(_not_importable("<Weitere Daten nach Archivende>", reason="ignoriert"))
     except (tarfile.TarError, RecursionError, RuntimeError) as e:
         # RecursionError (hundreds of chained LongLink/PAX headers make tf.next() recurse)
         # is a RuntimeError subclass; nested containers degrade through _extract_nested.
@@ -948,45 +984,23 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
     return result
 
 
-_EML_MAX_SEMICOLONS_PER_LINE = 1000
-_EML_MAX_CONTINUATION_RUN = 5000
-_EML_MAX_LINES_SHORT = 200_000
-_EML_MIN_AVG_LINE = 16
-# Bytes to delete so that each physical line keeps ONLY its ';' characters (plus the line breaks).
-_KEEP_FOR_SEMICOLONS = b";\r\n"
-_DELETE_FOR_SEMICOLONS = bytes(b for b in range(256) if b not in _KEEP_FOR_SEMICOLONS)
-# Start of a line that does NOT continue the previous one (the \n of '\r\n' counts, its '\r' does not).
-_RE_PLAIN_LINE_START = re.compile(rb"(?:\r(?!\n)|\n)(?![ \t])")
-
-
-def _continuation_run_exceeds(data: bytes, limit: int) -> bool:
-    """True when more than ``limit`` consecutive lines start with space/tab. Cheap total count first (normal
-    mails have few such lines); then one pass over the NON-continuation line starts, counting in C between them."""
-    count = data.count
-    if count(b"\n ") + count(b"\n\t") + count(b"\r ") + count(b"\r\t") <= limit:
-        return False
-    prev = 0
-    for m in _RE_PLAIN_LINE_START.finditer(data):
-        pos = m.start()
-        if count(b"\n ", prev, pos) + count(b"\n\t", prev, pos) + count(b"\r ", prev, pos) + count(b"\r\t", prev, pos) > limit:
-            return True
-        prev = pos
-    end = len(data)
-    return count(b"\n ", prev, end) + count(b"\n\t", prev, end) + count(b"\r ", prev, end) + count(b"\r\t", prev, end) > limit
+# One header group (a 'Name: value' line plus its folded continuation lines) may span at most this many bytes.
+# Real headers are a few hundred bytes; the stdlib header parser is quadratic in the size of a group
+# (parameter lists, folded values, whitespace-only continuation lines), however the group is folded.
+_EML_MAX_HEADER_GROUP = 64 * 1024
+# stdlib header start (field name = printable ASCII without ':'; anchored at a line start), then the rest of the line
+# and every following line that starts with space/tab. Linear: the group is consumed once, no nested backtracking.
+_RE_HEADER_GROUP = re.compile(
+    rb"(?<![^\r\n])[\041-\071\073-\176]+:[^\r\n]*(?:(?:\r\n|\n|\r)[ \t][^\r\n]*)*")
 
 
 def _scan_eml_bytes(data: bytes) -> None:
-    """O(n) raw-bytes pre-scan before the stdlib header parser (quadratic on huge parameter lists, folded
-    values and whitespace-only lines). Raises ValueError; normal mails (long base64 bodies, long To: lists) pass."""
-    lines = data.count(b"\n") + data.count(b"\r") - data.count(b"\r\n") + 1
-    if lines > _EML_MAX_LINES_SHORT and len(data) < _EML_MIN_AVG_LINE * lines:
-        raise ValueError(f"E-Mail enthält zu viele sehr kurze Zeilen (> {_EML_MAX_LINES_SHORT})")
-    if data.count(b";") > _EML_MAX_SEMICOLONS_PER_LINE:
-        # Per line only its ';' survive, so a line with too many of them is one long run of ';'.
-        if b";" * (_EML_MAX_SEMICOLONS_PER_LINE + 1) in data.translate(None, _DELETE_FOR_SEMICOLONS):
-            raise ValueError(f"E-Mail enthält eine Zeile mit zu vielen Parametern (> {_EML_MAX_SEMICOLONS_PER_LINE})")
-    if _continuation_run_exceeds(data, _EML_MAX_CONTINUATION_RUN):
-        raise ValueError(f"E-Mail enthält zu viele Fortsetzungszeilen (> {_EML_MAX_CONTINUATION_RUN})")
+    """O(n) raw-bytes pre-scan before the stdlib header parser. Raises ValueError when any header group is
+    longer than ``_EML_MAX_HEADER_GROUP``; normal mails (long base64 bodies, long To: lists, pretty-printed
+    7bit/8bit bodies, many short lines) pass."""
+    for m in _RE_HEADER_GROUP.finditer(data):
+        if m.end() - m.start() > _EML_MAX_HEADER_GROUP:
+            raise ValueError(f"E-Mail enthält einen zu langen Kopfzeilenblock (> {_EML_MAX_HEADER_GROUP // 1024} KiB)")
 
 
 def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
@@ -1009,7 +1023,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
             elif not isinstance(content, bytes):
                 content = str(content).encode("utf-8")
             return {"name": filename, "content": _check_pdf(_convert(budget, content, filename))}
-        except _InvalidPdf as e:
+        except (_InvalidPdf, _OutputTooLarge) as e:
             return _not_importable(filename, reason=str(e))
         except Exception:
             return _not_importable(filename)
@@ -1022,7 +1036,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
         try:
             return {"name": name, "content": _check_pdf(_convert(budget, content, name))}
         except Exception as e:
-            logger.warning("Anhang nicht importierbar: %s", e)  # no file name in logs (PII)
+            logger.warning("Anhang nicht importierbar (%s)", type(e).__name__)  # never names or messages (PII)
             return _not_importable(name, reason=str(e))
 
     def _msg_children(message, depth: int, folder_depth: int) -> List[Dict[str, Any]]:
@@ -1075,7 +1089,11 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
             budget.take_member()  # every attachment node counts, stubs included
             fname = "Anhang"  # gebunden, bevor att-Zugriffe werfen können
             try:
-                fname = uniq(_safe_leaf_name(att.name, "Anhang"))
+                raw_name = att.name
+                ctype = (getattr(att, "mime_type", None) or "").split(";")[0].strip().lower()
+                if att.kind == "data" and ctype:  # PR_ATTACH_MIME_TAG: same dispatch rules as the EML path
+                    raw_name = _name_for_ctype(raw_name, ctype) if raw_name else "Anhang" + _ext_for_ctype(ctype)
+                fname = uniq(_safe_leaf_name(raw_name, "Anhang"))
                 if att.kind == "embedded":
                     out.append(_embedded_message(att, fname, depth, folder_depth, uniq))
                 elif att.kind != "data":
@@ -1092,7 +1110,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
                 else:
                     out.append(_not_importable(fname))
             except Exception as e:
-                logger.warning("MSG-Anhang konnte nicht gelesen werden: %s", e)
+                logger.warning("MSG-Anhang konnte nicht gelesen werden (%s)", type(e).__name__)
                 out.append(_not_importable(fname if fname else "Anhang"))
         return out
 
@@ -1170,7 +1188,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
 
             file_name = _safe_leaf_name(f"{base_name}{extension}", "Mail")
 
-            logger.debug("Aufruf _convert_mail_body mit Datei: %s", file_name)
+            logger.debug("Aufruf _convert_mail_body")
 
             # Bomb budget (shared): the body counts as a member + against the byte cap
             # (an oversized body alone can be a DoS). Check the member cap FIRST —
@@ -1294,8 +1312,9 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
         except RecursionError:
             logger.warning("[extract_email_to_structure] MIME-Struktur zu tief verschachtelt")
             result.append(_not_importable("Unbekannte E-Mail", reason="MIME-Struktur zu tief verschachtelt"))
-        except Exception:
-            logger.exception("[extract_email_to_structure] Ausnahme beim Parsen der EML:")
+        except Exception as e:
+            # Type only: exception messages and tracebacks can carry names/payload (PII).
+            logger.error("[extract_email_to_structure] Ausnahme beim Parsen der EML (%s)", type(e).__name__)
             result.append(_not_importable("Unbekannte E-Mail"))
 
     # .msg
@@ -1306,7 +1325,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
         except Exception as e:
             # Ursache mitgeben (Log + __cause__) — "Ungültige MSG-Datei" allein ließ
             # den eigentlichen Fehler (defekter CFB, Reader-Bug) unsichtbar.
-            logger.warning("MSG-Parsing fehlgeschlagen: %s", e)
+            logger.warning("MSG-Parsing fehlgeschlagen (%s)", type(e).__name__)
             if not msg_reader.AVAILABLE:
                 raise ValueError("MSG-Unterstützung nicht installiert (optionale Pakete olefile, compressed-rtf)") from e
             raise ValueError("Ungültige MSG-Datei") from e

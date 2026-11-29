@@ -67,6 +67,13 @@ _LZFU_INIT_DICT = (b'{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\fnil
 _LZFU_DICT_SIZE = 4096
 
 
+def _rtf_overflow(decoded: int) -> MsgTooLarge:
+    """The decoder hit its output cap after ``decoded`` bytes: that is the work a caller may charge."""
+    err = MsgTooLarge("RTF größer als erlaubt")
+    err.decoded = decoded
+    return err
+
+
 def _lzfu_decompress(data: bytes, cap: int) -> bytes:
     """Decompress a PidTagRtfCompressed container (LZFu or MELA, MS-OXRTFCP). Same results as
     ``compressed_rtf.decompress`` for valid input, but the output is bounded by ``cap``: the header's ``raw_size``
@@ -106,7 +113,7 @@ def _lzfu_decompress(data: bytes, cap: int) -> bytes:
                     return bytes(out)
                 for step in range(length + 2):
                     if len(out) >= cap:
-                        raise MsgTooLarge("RTF größer als erlaubt")
+                        raise _rtf_overflow(len(out))
                     ch = dic[(offset + step) % _LZFU_DICT_SIZE]
                     out.append(ch)
                     dic[write] = ch
@@ -115,7 +122,7 @@ def _lzfu_decompress(data: bytes, cap: int) -> bytes:
                 if i >= len(body):
                     return bytes(out)
                 if len(out) >= cap:
-                    raise MsgTooLarge("RTF größer als erlaubt")
+                    raise _rtf_overflow(len(out))
                 ch = body[i]
                 i += 1
                 out.append(ch)
@@ -168,6 +175,7 @@ class MsgAttachment:
         self.short_name = owner._meta_string("3704", self._path)
         self.display_name = owner._meta_string("3001", self._path)
         self.content_id = owner._meta_string("3712", self._path)
+        self.mime_type = owner._meta_string("370E", self._path)   # PR_ATTACH_MIME_TAG
         data_path = self._path + ["__substg1.0_37010102"]
         emb_path = self._path + ["__substg1.0_3701000D"]
         self.kind, self.reason, self.size = "unsupported", "", 0
@@ -190,7 +198,7 @@ class MsgAttachment:
         """Placeholder for an attachment storage whose properties cannot be read: never data, never embedded."""
         att = cls.__new__(cls)
         att._owner, att._path, att._method = owner, owner._prefix + [storage], 0
-        att.long_name = att.short_name = att.display_name = att.content_id = None
+        att.long_name = att.short_name = att.display_name = att.content_id = att.mime_type = None
         att.kind, att.reason, att.size = "unsupported", "Anhang nicht lesbar", 0
         return att
 
@@ -329,26 +337,29 @@ class MsgMessage:
         key = (self._body_cap(MAX_RTF_BYTES), self._body_cap(MAX_RTF_OUTPUT_BYTES))
         outcomes = self._cache.setdefault("rtf_outcomes", {})
         if key not in outcomes:
-            value, too_large = None, False
+            value, too_large, decoded = None, False, 0
             try:
                 raw = self._stream("__substg1.0_10090102", cap=self._body_cap(MAX_RTF_BYTES))
                 if raw:
                     value = _lzfu_decompress(raw, self._body_cap(MAX_RTF_OUTPUT_BYTES))
-            except MsgTooLarge:
+            except MsgTooLarge as e:
                 too_large = True
+                decoded = getattr(e, "decoded", 0)    # only a decoder that ran and hit the cap has decoded anything
             except Exception:                         # bad CRC / truncated container: body just absent
                 value = None
-            outcomes[key] = (value, too_large)
+            outcomes[key] = (value, too_large, decoded)
             if not too_large:
                 self._cache["rtf"] = value
-        value, too_large = outcomes[key]
+        value, too_large, decoded = outcomes[key]
         if too_large:
-            self._cache["rtf_overflow"] = self._body_cap(MAX_RTF_OUTPUT_BYTES)
+            if decoded:
+                self._cache["rtf_overflow"] = decoded
             raise MsgTooLarge("RTF größer als erlaubt")
         return value
 
     def rtf_overflow(self) -> int:
-        """Cap that an RTF decode failed against (0 if none did) — work the caller may charge, once."""
+        """Bytes an RTF decode produced before it hit its output cap (0 if none did, also when the size checks
+        refused it before any decoding) — work the caller may charge, once."""
         return self._cache.get("rtf_overflow", 0)
 
     @property
@@ -438,16 +449,18 @@ class MsgMessage:
                 try:
                     if kind == "html":
                         body = self.html_body
-                        if body:
-                            return ".html", body
+                        found = (".html", body) if body else None
                     elif kind == "text":
                         body = self.text_body
-                        if body:
-                            return ".txt", body.encode("utf-8")
+                        found = (".txt", body.encode("utf-8")) if body else None
                     else:
                         body = self.rtf_body
-                        if body:
-                            return ".rtf", body
+                        found = (".rtf", body) if body else None
+                    if found:
+                        # Results are cached by name, not by cap: enforce the caller's cap on every return.
+                        if cap is not None and len(found[1]) > cap:
+                            raise MsgTooLarge("Stream größer als erlaubt")
+                        return found
                 except MsgTooLarge:
                     too_large = True
             if too_large:
