@@ -185,3 +185,9 @@ def test_an_inline_html_file_does_not_become_the_body():
 def test_a_named_text_part_alone_is_imported_once():
     raw = H + b'Content-Type: text/html; name="r.html"\r\nContent-Disposition: inline; filename=r.html\r\n\r\n<b>x</b>\r\n'
     assert len(run(raw)) == 1
+
+
+def test_more_than_fifty_extra_text_parts_leave_a_placeholder():
+    raw = mp(b"mixed", [BODY] + [part(b"text/plain", b"", b"t%d" % i) for i in range(60)])
+    got = names(raw)
+    assert sum("(Teil " in n for n in got) == 50 and any(n.startswith("Weitere Textteile – nicht importierbar") for n in got), got

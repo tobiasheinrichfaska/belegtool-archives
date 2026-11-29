@@ -907,7 +907,23 @@ def _tidy_quotes(value: str) -> str:
     return value
 
 
+_NO_CACHE = object()
+
+
 def _filename_of(part) -> Optional[str]:
+    """Memoised on the part (one mail parse = one set of part objects): the body choice, the text-part search and the
+    attachment walk all ask, and parsing a large parameter header is the dominant cost of a mail with many parts."""
+    cached = getattr(part, "_beleg_fname", _NO_CACHE)
+    if cached is _NO_CACHE:
+        cached = _filename_uncached(part)
+        try:
+            part._beleg_fname = cached
+        except Exception:
+            pass
+    return cached
+
+
+def _filename_uncached(part) -> Optional[str]:
     """``Content-Disposition: filename`` else ``Content-Type: name`` (like ``get_filename``), RFC 2047 words and
     RFC 2231 values decoded with the strict ladder; an unknown charset keeps its letters."""
     from email.message import Message
@@ -960,6 +976,7 @@ def _description_name(part) -> Optional[str]:
 _BODY_TYPES = ("text/html", "text/plain", "text/rtf")      # body preference (html first, like get_body below)
 _MAX_TEXT_SCAN = 5000                                       # parts looked at / nesting depth when searching text parts
 _MAX_TEXT_DEPTH = 40
+_MAX_EXTRA_TEXTS = 50                                         # further text parts imported per mail (more: one placeholder)
 
 
 def _text_leaves(part, out=None, depth=0):
@@ -1197,7 +1214,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             extra_parts = [p for p in _extra_text_parts(msg, body_part) if p is not None and _text_of(p).strip()]
         except Exception:
             extra_parts = []
-        extra_no = {id(p): i + 2 for i, p in enumerate(extra_parts[:50])}
+        extra_no = {id(p): i + 2 for i, p in enumerate(extra_parts[:_MAX_EXTRA_TEXTS])}
         if not body_part:
             logger.warning("Kein Body gefunden")
         content_type = body_part.get_content_type() if body_part else "text/plain"
@@ -1213,6 +1230,10 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             out.append(_not_importable(file_name, reason=_fail_reason(e)))
         else:
             _add_text_entry(body_content, file_name)
+
+        if len(extra_parts) > _MAX_EXTRA_TEXTS and budget.can_take_member():
+            budget.take_member()
+            out.append(_not_importable("Weitere Textteile", reason="Limit überschritten"))
 
         generated = set()  # generated attachment names of THIS mail ("Anhang.pdf", "Anhang 2.pdf", ...)
 
