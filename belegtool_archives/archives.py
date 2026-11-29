@@ -892,6 +892,19 @@ def _decode_encoded_message(inner, cte: str):
         return None
 
 
+def _tidy_quotes(value: str) -> str:
+    """Stray quotes left after ``get_params`` unquoted a well-formed value: ``"x.pdf" size=3`` (missing ``;``) -> ``x.pdf``,
+    ``"x.pdf`` / ``x.pdf"`` -> ``x.pdf``, ``'x.pdf'`` -> ``x.pdf``. Only quote characters are removed, never anything else;
+    an apostrophe inside a name (``O'Brien.pdf``) stays."""
+    value = value.strip()
+    if value.startswith('"') or value.endswith('"'):
+        closed = re.match(r'"((?:[^"\\]|\\.)*)"(?:\s|\Z)', value)
+        value = closed.group(1) if closed else value.replace('"', "")
+    elif len(value) > 2 and value[0] == value[-1] == "'":
+        value = value[1:-1]
+    return value
+
+
 def _filename_of(part) -> Optional[str]:
     """``Content-Disposition: filename`` else ``Content-Type: name`` (like ``get_filename``), RFC 2047 words and
     RFC 2231 values decoded with the strict ladder; an unknown charset keeps its letters."""
@@ -909,7 +922,7 @@ def _filename_of(part) -> Optional[str]:
                 if isinstance(v, tuple):                   # RFC 2231: (charset, language, value)
                     text = _decode_text(v[2].encode("latin-1", "replace"), v[0] or None)
                 else:
-                    text = _decode_header_words(v)
+                    text = _decode_header_words(_tidy_quotes(v))
                 if text.strip():                           # an empty filename*= must not hide a usable fallback
                     return text.strip()
         return None
