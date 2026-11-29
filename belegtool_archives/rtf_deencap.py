@@ -21,6 +21,15 @@ from . import codepages
 
 _MAX_DEPTH = 500
 
+# CPU bound: the tokenizer below costs ~1 us per token in pure Python, and a token starts at '{', '}' or '\\' (plus at most
+# one text run between two of them). Those bytes are counted at C speed before the loop. Real Outlook bodies have
+# 30-300 per KB; 2 million allow a 10 MB body with 200 per KB and cost a few seconds at most.
+_MAX_RTF_SPECIALS = 2_000_000
+
+
+class RtfTooComplex(ValueError):
+    """More braces/control words than the CPU bound allows; the caller falls back to the text body / raw RTF."""
+
 _TOKEN = re.compile(
     rb"(?P<open>\{)|(?P<close>\})"
     rb"|\\(?P<word>[A-Za-z]{1,32})(?P<param>-?\d{1,10})? ?"
@@ -81,6 +90,8 @@ def deencapsulate(rtf: bytes, default_cp: Optional[int] = None) -> Optional[Tupl
     kind, cp = _kind(rtf, default_cp)
     if kind is None:
         return None
+    if rtf.count(b"{") + rtf.count(b"}") + rtf.count(b"\\") > _MAX_RTF_SPECIALS:
+        raise RtfTooComplex("RTF enthält zu viele Steuerzeichen")
     codec = _codec(cp)
     dec = codecs.getincrementaldecoder(codec)("replace")
     html = kind == "html"

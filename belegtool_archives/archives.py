@@ -30,7 +30,7 @@ import struct
 import zipfile
 from email import policy
 from email.parser import BytesParser
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from . import msg_reader
 from . import names as _names
@@ -887,33 +887,116 @@ _EML_PARSED_PREFIXES = (b"content-", b"mime-version", b"subject", b"date", b"mes
 # message is bounded as well.
 _EML_PARSED_FIRST = frozenset(p[0] for p in _EML_PARSED_PREFIXES)
 _EML_MAX_PARSED_SEMICOLONS = 200
+_EML_MAX_LINES = 12_000_000                 # total lines ('\n', '\r', '\r\n') of one mail (memory ~ line count)
 _EML_MAX_PARSED_TOTAL = 2 * 1024 * 1024
 # stdlib header start (field name = printable ASCII without ':'; anchored at a line start), then the rest of the line
-# and every following line that starts with space/tab. Linear: the group is consumed once, no nested backtracking.
-_RE_HEADER_GROUP = re.compile(
-    rb"(?<![^\r\n])([\041-\071\073-\176]+):[^\r\n]*(?:(?:\r\n|\n|\r)[ \t][^\r\n]*)*")
+# and every following line that starts with space/tab. Linear: the group is consumed once, no nested backtracking;
+# the name is matched atomically ((?=(..))\1: a line without ':' costs one pass, not one backtrack per column).
+# Group 1 is the field name = the line start. The line start is found by CONSUMING the preceding terminator (the
+# engine then skips to the next '\r'/'\n' instead of testing a lookbehind at every byte: ~2x faster on base64 bodies).
+_HEADER_GROUP_TAIL = rb"[^\r\n]*(?:(?:\r\n|\n|\r)[ \t][^\r\n]*)*"
+_RE_HEADER_GROUP = re.compile(rb"[\r\n](?=([\041-\071\073-\176]+))\1:" + _HEADER_GROUP_TAIL)
+_RE_HEADER_GROUP_FIRST = re.compile(rb"(?=([\041-\071\073-\176]+))\1:" + _HEADER_GROUP_TAIL)
+
+
+def _header_groups(data: bytes, start: int = 0, end: Optional[int] = None):
+    """Yield ``(group_start, group_end, name)`` for every header group whose line starts in ``data[start:end]``
+    (``start`` must be 0 or just after a line terminator)."""
+    end = len(data) if end is None else end
+    pos = start
+    if start == 0:
+        m = _RE_HEADER_GROUP_FIRST.match(data, 0, end)
+        if m:
+            yield 0, m.end(), m.group(1)
+            pos = m.end()
+    elif start > 0:
+        pos = start - 1  # the terminator in front of the first line is part of the pattern
+    for m in _RE_HEADER_GROUP.finditer(data, pos, end):
+        yield m.start(1), m.end(), m.group(1)
+
+
+# stdlib feedparser headerRE: a line belongs to a header block when it is 'From ', a continuation line or 'name:'.
+_RE_NOT_HEADER_LINE = re.compile(rb"(?!From |[ \t]|[\041-\071\073-\176]*:)")
+# the end of a header run: a terminator followed by a line that is none (the terminator is consumed, so the engine skips
+# straight from terminator to terminator instead of testing a lookbehind at every byte of a 100 MB header line)
+_RE_BODY_LINE_START = re.compile(rb"(?:\r\n|\n|\r(?!\n))(?!From |[ \t]|[\041-\071\073-\176]*:)")
+_RE_BOUNDARY_LINE_END = re.compile(rb"[^\r\n]*(?:\r\n|\n|\r)?")
+_RE_ONE_NL = re.compile(rb"(?:\r\n|\n|\r)")
+_RE_MESSAGE_CTYPE = re.compile(rb"message/", re.I)
+_RE_MESSAGE_MULTI = re.compile(rb"message/(?:delivery-status|disposition-notification|feedback-report)", re.I)
+_EML_MAX_NESTED_HEADER_BLOCKS = 200
+
+
+def _eml_header_blocks(data: bytes) -> List[Tuple[int, int]]:
+    """Disjoint spans ``(start, end)`` in which the stdlib parser can read a header block: the message start, the line
+    after every '--' line (a possible boundary delimiter), and, when a block announces 'message/...', the block that
+    follows the next blank line (an embedded mail has its own headers; delivery-status style parts chain several
+    blank-separated blocks, at most ``_EML_MAX_NESTED_HEADER_BLOCKS``, after that everything that follows counts).
+    Body text is in no span. Over-approximates (every '--' line is a possible boundary): never hides a real header."""
+    starts = set()
+    for sep in (b"\n--", b"\r--"):
+        pos = data.find(sep)
+        while pos >= 0:
+            starts.add(pos + 1)
+            pos = data.find(sep, pos + 1)
+    if data.startswith(b"--"):
+        starts.add(0)
+    firsts = [0]
+    for st in sorted(starts):
+        m = _RE_BOUNDARY_LINE_END.match(data, st)  # always matches (every part optional)
+        firsts.append(m.end() if m else len(data))
+    spans: List[Tuple[int, int]] = []
+    covered = -1                                      # a start inside an earlier span adds nothing: skipping it keeps
+    for s in sorted(set(firsts)):                     # the scan linear (a header run full of '--x: y' lines)
+        if s < covered:
+            continue
+        multi = False
+        for _ in range(_EML_MAX_NESTED_HEADER_BLOCKS):
+            if _RE_NOT_HEADER_LINE.match(data, s):
+                e = s
+            else:
+                m = _RE_BODY_LINE_START.search(data, s)
+                e = m.end() if m else len(data)
+            spans.append((s, e))
+            covered = e
+            if e >= len(data) or not (_RE_MESSAGE_CTYPE.search(data, s, e) or multi):
+                break
+            multi = multi or _RE_MESSAGE_MULTI.search(data, s, e) is not None   # DSN: several blank-separated blocks
+            nl = _RE_ONE_NL.match(data, e)           # the blank line that ends the headers ...
+            if nl is None or (multi and s == e):
+                break
+            s = nl.end()                              # ... the embedded message's headers follow
+        else:
+            spans.append((s, len(data)))              # absurd nesting: count everything that follows
+            covered = len(data)
+    return spans
 
 
 def _scan_eml_bytes(data: bytes) -> None:
     """O(n) raw-bytes pre-scan before the stdlib header parser. Raises ValueError when a header group is longer
     than its limit: ``_EML_MAX_HEADER_GROUP`` for fields we parse structurally, ``_EML_MAX_OTHER_HEADER_GROUP`` for
-    all others; normal mails (long base64 bodies, long To:/References: lists, pretty-printed 7bit/8bit bodies,
-    many short lines) pass."""
+    all others (these size caps hold over ALL data: the stdlib is quadratic per group wherever it sees one). The
+    summed size of the parsed groups and the parameter count apply only inside real header blocks
+    (``_eml_header_blocks``): a text body, attachment or pasted mbox full of 'Date: ...' lines is no header budget.
+    Normal mails (long base64 bodies, long To:/References: lists, many short lines) pass."""
     parsed_total = 0
-    for m in _RE_HEADER_GROUP.finditer(data):
-        start = m.start()
-        size = m.end() - start
-        # the first byte rules out almost every short group before the (slower) prefix check
-        parsed = data[start] | 0x20 in _EML_PARSED_FIRST and m.group(1).lower().startswith(_EML_PARSED_PREFIXES)
-        if parsed:
+    for bs, be in _eml_header_blocks(data):
+        for start, gend, name in _header_groups(data, bs, be):
+            if not (data[start] | 0x20 in _EML_PARSED_FIRST and name.lower().startswith(_EML_PARSED_PREFIXES)):
+                continue
+            size = gend - start
             parsed_total += size
             if parsed_total > _EML_MAX_PARSED_TOTAL:
                 raise ValueError(
                     f"E-Mail enthält zu viele Kopfzeilen mit strukturierten Feldern (> {_EML_MAX_PARSED_TOTAL // 1024} KiB)")
-            if size > 256 and data.count(b";", start, m.end()) > _EML_MAX_PARSED_SEMICOLONS:
+            if size > 256 and data.count(b";", start, gend) > _EML_MAX_PARSED_SEMICOLONS:
                 raise ValueError(f"E-Mail enthält eine Kopfzeile mit zu vielen Parametern (> {_EML_MAX_PARSED_SEMICOLONS})")
+    for start, gend, name in _header_groups(data):
+        size = gend - start
         if size <= _EML_MAX_HEADER_GROUP:
             continue
+        # the first byte rules out almost every long group before the (slower) prefix check
+        parsed = data[start] | 0x20 in _EML_PARSED_FIRST and name.lower().startswith(_EML_PARSED_PREFIXES)
         limit = _EML_MAX_HEADER_GROUP if parsed else _EML_MAX_OTHER_HEADER_GROUP
         if size > limit:
             raise ValueError(f"E-Mail enthält einen zu langen Kopfzeilenblock (> {limit // 1024} KiB)")
@@ -1084,11 +1167,23 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
         # The parser splits lines on '\n', '\r' and '\r\n': count '\n--' and '\r--' ('\r\n--' has no '\r--').
         if data.count(b"\n--") + data.count(b"\r--") + data.startswith(b"--") > max_boundaries:
             raise ValueError(f"E-Mail enthält zu viele Teile (> {max_boundaries})")
+        # Memory grows with the LINE count (stdlib parse + payload decode cost ~70-100 bytes per line, so tiny-line
+        # bodies need 30-90x the input): bound it before parsing. 76-column base64 of 500 MB decoded is ~8.9M lines.
+        lines = data.count(b"\n") + data.count(b"\r") - data.count(b"\r\n")
+        if lines > _EML_MAX_LINES:
+            raise ValueError(f"E-Mail hat zu viele Zeilen (> {_EML_MAX_LINES})")
         _scan_eml_bytes(data)
         try:
             msg = BytesParser(policy=policy.default).parsebytes(data)
             if not msg.keys():  # no header at all: not a mail (and not CFB) → garbage
                 raise _NotAMail("Ungültige MSG-Datei")
+
+            # multipart/* whose boundary the parser could not use (missing/empty/unquoted-special boundary, start
+            # delimiter absent): the stdlib returns a NON-multipart message with the raw body as string payload.
+            # Deliver that raw text as the body (+ a stub) instead of an empty result.
+            mime_broken = msg.get_content_maintype() == "multipart" and not msg.is_multipart()
+            if mime_broken:
+                msg.set_type("text/plain")
 
             # Kein From/Subject ins Log (PII) — nur dass das Parsing lief.
             logger.debug("EML-Parsing abgeschlossen")
@@ -1150,7 +1245,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
             def _leaves(p):
                 # Like walk(), but a message/rfc822 part is ONE leaf: its inner parts
                 # must not be flattened into the top level.
-                if p.get_content_maintype() == "multipart":
+                if p.get_content_maintype() == "multipart" and p.is_multipart():
                     for sub in p.iter_parts():
                         if (p.get_content_subtype() == "alternative"
                                 and sub.get_content_type() in ("text/plain", "text/html", "text/rtf")):
@@ -1240,6 +1335,10 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                     # after its content type; stubbed only when empty / undecodable.
                     content, why = _decoded(part)
                     _add_leaf(content, "Anhang" + _ext_for_ctype(ctype), why)
+                elif maintype == "multipart":
+                    # nested multipart whose boundary is unusable (is_multipart() False): a stub, not silence
+                    budget.take_member()
+                    result.append(_not_importable(_uniq("Anhang"), reason="MIME-Struktur nicht lesbar"))
                 elif maintype == "text" and not (
                         id(part) in alt_ids
                         or (ctype in ("text/plain", "text/html", "text/rtf") and ctype != content_type)):
@@ -1257,6 +1356,9 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                                     else "kein Dateiname")
                     result.append(_not_importable(
                         _uniq("Anhang" + _ext_for_ctype(ctype)), reason=why_nameless))
+            if mime_broken and budget.can_take_member():
+                budget.take_member()
+                result.append(_not_importable(_uniq("MIME-Struktur"), reason="MIME-Struktur nicht lesbar"))
         except _NotAMail as e:
             raise ValueError("Ungültige MSG-Datei") from e
         except RecursionError:

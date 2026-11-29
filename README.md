@@ -149,6 +149,9 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
 
 - Nameless signature and delivery-report parts of a mail: `application/pgp-signature`, `application/pkcs7-signature`,
   `application/x-pkcs7-signature`, `message/delivery-status`, `message/disposition-notification` and `message/feedback-report`.
+- Mail with `multipart/mixed` (or any multipart) and a NAMELESS `text/plain` / `text/html` part whose type differs from the chosen body: it is
+  treated as another rendering of the body and not imported separately (audit finding B4, deliberate). Such a part with a file name or an
+  attachment disposition is an attachment as usual.
 - ZIP directory entries, and TAR entries that are neither regular files nor links (directories, FIFOs, devices).
 - macOS metadata in ZIP and TAR, also when nested: the `__MACOSX/` tree, AppleDouble sidecars (`._*`) and `.DS_Store`. Other dotfiles lose their leading dots (`.hidden.pdf` becomes `hidden.pdf`).
 
@@ -158,6 +161,10 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
 - `Weitere Anhänge` (MSG) and `Weitere Teile` (EML) with reason `Limit überschritten`: the member limit is reached, and the rest of the
   mail is not read. `Weitere Einträge` (ZIP/TAR) appears only when the SHARED budget runs out inside a nested container. A top-level ZIP or TAR
   with more than 500 entries is refused as a whole (`ValueError`, see [Error messages](#error-messages)).
+- `MIME-Struktur` with reason `MIME-Struktur nicht lesbar`: the mail declares `multipart/*` but the boundary is unusable (missing, empty,
+  unquoted special characters, not present in the body). The raw text is imported as the body (`.txt`) and this stub is added; it counts as
+  a member. A nested part with the same defect becomes the stub `Anhang – nicht importierbar (MIME-Struktur nicht lesbar)`. A truncated
+  multipart without its closing delimiter is still read normally.
 - `zu tief verschachtelt`: the nesting limit or the total folder-depth limit is reached, and the container is not opened.
 - `Anhang.ics` with reason `Kalendereintrag` and `Anhang.vcf` with reason `Kontakt (vCard)`: nameless calendar or vCard parts WITHOUT an
   attachment disposition (with one they are leaves `Anhang.ics` / `Anhang.vcf`). Other nameless text parts get the reason `kein Dateiname`.
@@ -180,22 +187,29 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
   if that fails it is tried as UTF-8, then as Windows-1252 with replacement characters.
 - MSG: the body is chosen in the order HTML (0x1013, bytes as stored), then HTML unwrapped from an encapsulated RTF (`\fromhtml1`),
   then plain text turned into minimal HTML, then the raw RTF as `.rtf`. An ordinary, non-encapsulated RTF is not converted.
-- MSG: if the HTML or RTF body is too large for the remaining budget, the plain text is used instead.
+- MSG: if the HTML or RTF body is too large for the remaining budget, the plain text is used instead. The same holds for an
+  encapsulated RTF with more than 2 000 000 braces and control words (decoding costs about 1 microsecond each): it is not unwrapped.
 
 **EML pre-scan limits:** checked on the raw bytes before the MIME tree is built. A mail that exceeds one of them fails as a whole: a
 top-level `.eml` raises `ValueError`, and a nested one becomes a stub carrying that message.
 
 - more than 20 times the member limit (10 000) lines that start with `--` (MIME boundaries);
+- more than 12 000 000 lines in the whole mail (`\n`, `\r` and `\r\n` each count as one): parsing memory grows with the line count
+  (about 70 to 100 bytes per line), so a body of tiny lines needs far more memory than its size. A 500 MB attachment as 76-column base64
+  has about 8.9 million lines and passes;
 - a header group longer than its limit. A header group is a line that starts like a header field (`Name:`) plus all following lines that
   start with a space or tab, however the value is folded. The limit depends on the field name: 64 KiB for the fields the importer parses
   itself (names starting with `Content-`, plus `MIME-Version`, `Subject`, `Date`, `Message-ID`), 1 MiB for every other field (long
   `To:`/`Cc:` lists, `References:`, `X-` headers). Body text is only affected when a line there looks like a header field and is longer
   than its limit together with its continuation lines (for example a minified 190 KB line that starts with `Note:` is judged by the
   1 MiB rule). Long pretty-printed bodies and CSV bodies with many short lines pass.
+- the two budgets below apply to header blocks only (the message headers, the headers after every `--` line, and the headers of an
+  embedded `message/...` part); body text, attachments and pasted mbox text are not counted, however many `Date:`-like lines they hold.
+  The 64 KiB / 1 MiB size limits above apply everywhere;
 - a header group of a field the importer parses itself (same names as above) with more than 200 `;` characters (legitimate
   `Content-Type`/`Content-Disposition` values have fewer than 20; an RFC 2231 filename split into 31 pieces has 31). The standard
   library parses parameter lists in quadratic time, so the size limit alone does not bound the total cost over many parts;
-- more than 2 MiB of header groups of those parsed fields in the whole message (all parts together). Address lists and other
+- more than 2 MiB of header groups of those parsed fields in all header blocks of the message (all parts together). Address lists and other
   unparsed fields (`To:`, `Cc:`, `References:`, `X-`) are not counted here.
 
 **Other notes:**
@@ -230,6 +244,8 @@ top-level `.eml` raises `ValueError`, and a nested one becomes a stub carrying t
 | MSG: body stream read | 64 MB |
 | MSG: compressed RTF read / decoded RTF | 32 MB / 32 MB |
 | MSG: properties of a message / of one attachment | 4 MB / 1 MB |
+| EML: lines in one mail | 12 000 000 |
+| MSG: RTF specials (`{`, `}`, `\`) per body | 2 000 000 (more: the plain text body, else the raw `.rtf`, is used) |
 
 Declared sizes (ZIP, TAR) are only a cheap pre-check. The bytes that actually decode are charged to the budget.
 
@@ -244,7 +260,7 @@ Declared sizes (ZIP, TAR) are only a cheap pre-check. The bytes that actually de
 - `ZIP-Archiv würde unkomprimiert <size> belegen (Limit: ...)`, `TAR-Archiv würde unkomprimiert ...`, `... überschreitet beim Entpacken das Limit von ...`
   and `... Gesamtmenge entpackter Daten überschreitet das Limit (...)`: declared or actual size over the byte or work cap.
 - `Container zu groß (Limit: ...)`: the top-level input is over twice the byte cap.
-- `E-Mail enthält zu viele Teile (> 10000)`, `E-Mail enthält zu viele Kopfzeilen mit strukturierten Feldern (> 2048 KiB)`,
+- `E-Mail hat zu viele Zeilen (> 12000000)`, `E-Mail enthält zu viele Teile (> 10000)`, `E-Mail enthält zu viele Kopfzeilen mit strukturierten Feldern (> 2048 KiB)`,
   `E-Mail enthält einen zu langen Kopfzeilenblock (> <n> KiB)`, `E-Mail enthält eine Kopfzeile mit zu vielen Parametern (> 200)`.
 - `MSG-Unterstützung nicht installiert (optionale Pakete olefile, compressed-rtf)`: a top-level `.msg` without the extra `msg`.
 - `Pfad ist keine reguläre Datei`, `Datei nicht gefunden oder nicht lesbar`: path arguments.
