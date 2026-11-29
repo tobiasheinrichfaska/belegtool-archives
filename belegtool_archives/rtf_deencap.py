@@ -15,7 +15,7 @@ pass. In HTML mode the output is at most about twice the input (a ``\\uN`` contr
 """
 import codecs
 import re
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, Callable, List, Optional, Tuple, Union
 
 from . import codepages
 
@@ -25,6 +25,12 @@ _MAX_DEPTH = 500
 # one text run between two of them). Those bytes are counted at C speed before the loop. Real Outlook bodies have
 # 30-300 per KB; 2 million allow a 10 MB body with 200 per KB and cost a few seconds at most.
 _MAX_RTF_SPECIALS = 2_000_000
+
+
+def count_specials(rtf: bytes) -> int:
+    """Number of bytes that start an RTF token ('{', '}', '\\'), counted at C speed: the CPU bound of the decode and
+    the base of the work a caller charges for it."""
+    return rtf.count(b"{") + rtf.count(b"}") + rtf.count(b"\\")
 
 
 class RtfTooComplex(ValueError):
@@ -80,17 +86,23 @@ def _kind(rtf: bytes, default_cp: Optional[int] = None) -> Tuple[Optional[str], 
     return None, cp
 
 
-def deencapsulate(rtf: bytes, default_cp: Optional[int] = None) -> Optional[Tuple[str, Union[bytes, str]]]:
+def deencapsulate(rtf: bytes, default_cp: Optional[int] = None,
+                  charge: Optional[Callable[[int], bool]] = None) -> Optional[Tuple[str, Union[bytes, str]]]:
     """``("html", bytes)`` / ``("text", str)`` for an encapsulated RTF body, else ``None``.
 
     The HTML bytes keep the RTF's own code page (``\\'e4`` becomes the single byte 0xE4, exactly as the
     ``<meta charset>`` inside the encapsulated tags says); the plain text is decoded. The code page is the RTF's
     ``\\ansicpg`` if it has one, else ``default_cp`` (Outlook's PidTagMessageCodepage), else cp1252.
+
+    ``charge(specials)`` (optional) is asked once, after the RTF proved to be encapsulated and under the specials cap
+    and before anything is decoded; it returns False when the caller's work budget refuses the decode, which is
+    reported like the cap: :class:`RtfTooComplex`.
     """
     kind, cp = _kind(rtf, default_cp)
     if kind is None:
         return None
-    if rtf.count(b"{") + rtf.count(b"}") + rtf.count(b"\\") > _MAX_RTF_SPECIALS:
+    specials = count_specials(rtf)
+    if specials > _MAX_RTF_SPECIALS or (charge is not None and not charge(specials)):
         raise RtfTooComplex("RTF enthält zu viele Steuerzeichen")
     codec = _codec(cp)
     dec = codecs.getincrementaldecoder(codec)("replace")

@@ -59,11 +59,10 @@ def _recorder():
 
 @pytest.fixture
 def small(monkeypatch):
-    """Scaled limits: 2 KiB summed parsed headers, 1 KiB / 4 KiB group caps, 20 parameters."""
-    monkeypatch.setattr(archives, "_EML_MAX_PARSED_TOTAL", 2048)
+    """Scaled limits (ADAPTED, cost model): 4 ms of model parse cost per mail, 1 KiB / 4 KiB group caps."""
+    monkeypatch.setattr(archives, "_EML_COST_BUDGET", 4000)
     monkeypatch.setattr(archives, "_EML_MAX_HEADER_GROUP", 1024)
     monkeypatch.setattr(archives, "_EML_MAX_OTHER_HEADER_GROUP", 4096)
-    monkeypatch.setattr(archives, "_EML_MAX_PARSED_SEMICOLONS", 20)
 
 
 def _rejected(raw: bytes) -> bool:
@@ -90,8 +89,8 @@ def _digest(parts, with_part_headers=False) -> bytes:
 
 
 @pytest.mark.parametrize("with_part_headers", [False, True])
-def test_digest_subparts_with_heavy_inner_headers_are_rejected_by_parameter_cap(small, with_part_headers):
-    # 8 parts x 60 params against a cap of 20 (the real attack: 8 x 15000 against 200)
+def test_digest_subparts_with_heavy_inner_headers_are_rejected_by_cost_budget(small, with_part_headers):
+    # ADAPTED (cost model): 8 parts x 60 params against a scaled budget of 4 ms (the real attack: 8 x 15000, cap 16 KiB)
     assert _rejected(_digest([_heavy(60)] * 8, with_part_headers))
 
 
@@ -101,10 +100,9 @@ def test_digest_attack_at_real_constants(with_part_headers):
 
 
 def test_digest_subparts_are_rejected_by_the_summed_budget(small, monkeypatch):
-    monkeypatch.setattr(archives, "_EML_MAX_PARSED_SEMICOLONS", 10_000)
     monkeypatch.setattr(archives, "_EML_MAX_HEADER_GROUP", 100_000)
-    monkeypatch.setattr(archives, "_EML_MAX_PARSED_TOTAL", 20_000)
-    parts = [_heavy(120, b"%d" % i) for i in range(8)]       # distinct; each ~700 bytes + 120 ';' x 32 = ~4.5 KB
+    monkeypatch.setattr(archives, "_EML_COST_BUDGET", 130_000)
+    parts = [_heavy(120, b"%d" % i) for i in range(8)]       # distinct; each ~700 bytes, ~4.4 ms of model cost per fetch (3 parts ~67 ms, 8 parts ~177 ms in all)
     assert _rejected(_digest(parts))
     assert not _rejected(_digest(parts[:3]))                 # well below the budget
 
@@ -135,7 +133,7 @@ def test_heavy_header_inside_a_nested_eml_degrades_to_a_stub(small):
 
 
 def test_rejection_texts_are_kept(small):
-    with pytest.raises(ValueError, match=r"zu vielen Parametern \(> 20\)"):
+    with pytest.raises(ValueError, match=r"zu viele Kopfzeilen mit strukturierten Feldern \(> 4 ms Parse-Aufwand\)"):
         archives.extract_email_to_structure(_digest([_heavy(60)]))
     with pytest.raises(ValueError, match=r"zu langen Kopfzeilenblock \(> 1 KiB\)"):
         archives.extract_email_to_structure(HDR + b"Content-Type: text/plain; a=" + b"x" * 1100 + b"\r\n\r\nx")
@@ -143,28 +141,34 @@ def test_rejection_texts_are_kept(small):
 
 class TestRegistry:
     def test_class_exists_and_counts_per_instance(self, monkeypatch):
-        monkeypatch.setattr(archives, "_EML_MAX_PARSED_TOTAL", 100)
+        # ADAPTED (cost model): the budget is a sum of model costs (integers), exact at the boundary.
+        c1, c2 = archives._header_cost("subject", "a" * 60), archives._header_cost("date", "b" * 40)
+        monkeypatch.setattr(archives, "_EML_COST_BUDGET", c1 + c2)
         reg = archives._GuardedHeaderRegistry()
         reg("Subject", "a" * 60)
-        reg("Date", "b" * 40)                                   # exactly 100: accepted
+        reg("Date", "b" * 40)                                   # exactly the budget: accepted
         with pytest.raises(archives._EmlHeaderTooComplex, match="strukturierten Feldern"):
             reg("Message-ID", "c")
-        archives._GuardedHeaderRegistry()("Subject", "a" * 100)  # a second mail has its own counter
+        archives._GuardedHeaderRegistry()("Subject", "a" * 60)  # a second mail has its own counter
 
-    def test_total_is_ignored_for_other_names_and_value_repeats_cost_once(self, monkeypatch):
-        monkeypatch.setattr(archives, "_EML_MAX_PARSED_TOTAL", 100)
+    def test_budget_is_ignored_for_other_names_and_every_fetch_of_a_value_is_charged(self, monkeypatch):
+        # ADAPTED (cost model): a repeated (name, value) used to cost once (memo); the stdlib parses on every fetch, so
+        # every fetch is charged now (and no parse tree is retained).
         reg = archives._GuardedHeaderRegistry()
         for _ in range(50):
-            reg("X-Foo", "a" * 90)
-            reg("Subject", "same value")                         # fetched again and again: parsed (and counted) once
-        assert issubclass(archives._EmlHeaderTooComplex, ValueError)
-
-    def test_semicolon_cap_boundary(self, monkeypatch):
-        monkeypatch.setattr(archives, "_EML_MAX_PARSED_SEMICOLONS", 5)
+            reg("X-Foo", "a" * 90)                               # never charged
+        assert reg.fetches == 0 and reg.cost == 0
+        one = archives._header_cost("subject", "same value")
+        for _ in range(50):
+            reg("Subject", "same value")
+        assert reg.fetches == 50 and reg.cost == 50 * one
+        monkeypatch.setattr(archives, "_EML_COST_BUDGET", 49 * one)
         reg = archives._GuardedHeaderRegistry()
-        reg("Content-Type", "text/plain" + "; a=b" * 5 + " " * 300)
-        with pytest.raises(archives._EmlHeaderTooComplex, match=r"zu vielen Parametern \(> 5\)"):
-            reg("Content-Type", "text/plain" + "; a=c" * 6 + " " * 300)
+        with pytest.raises(archives._EmlHeaderTooComplex):
+            for _ in range(50):
+                reg("Subject", "same value")
+        assert reg.fetches == 50
+        assert issubclass(archives._EmlHeaderTooComplex, ValueError)
 
     def test_other_header_cap_applies_to_any_name(self, monkeypatch):
         monkeypatch.setattr(archives, "_EML_MAX_OTHER_HEADER_GROUP", 1024)

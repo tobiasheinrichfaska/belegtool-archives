@@ -119,6 +119,11 @@ _ARCHIVE_MAX_MEMBERS = BOMB_CAP_ENTRIES
 # _ARCHIVE_WORK_FACTOR x the byte cap (refunds of valid nested containers must not let
 # SIBLING containers reuse the byte budget over and over).
 _ARCHIVE_WORK_FACTOR = 4
+# De-encapsulating an RTF costs ~0.75 us per special ('{', '}', '\\') (measured ~1.5 s for 2 million, 3.9 s for '{}'
+# shapes); an .msg can carry hundreds of embedded messages. Each decode is charged this many work bytes per special
+# (1.9M specials = ~486 MB of the 2000 MB work cap: ~4 such messages per import, ~6 s CPU; a 200k-specials newsletter
+# ~51 MB). A decode the work budget cannot pay is refused as 'RTF zu komplex'.
+_RTF_WORK_PER_SPECIAL = 256
 _WORK_MSG = "Gesamtmenge entpackter Daten überschreitet das Limit"
 
 # Cap for the RAW input container (read fully into memory before any guard runs):
@@ -904,27 +909,55 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
     return result
 
 
-# The stdlib structured-header parser (``email._header_value_parser``) is quadratic in the size of a header value
-# (parameter lists, folded values, whitespace-only continuation lines), however the value is folded, but only for the
-# fields our code reads structurally (names below). It runs when the parser or our code FETCHES such a header, so the
-# guard sits exactly there: a per-mail header factory (``_GuardedHeaderRegistry``) refuses a value before it is parsed.
-# No guess about where header blocks are (multipart/digest sub-parts, message/* parts, delivery-status chains ...): a
-# header that is never fetched is never parsed and costs nothing. Address lists (To/Cc/From) and References are never
-# read by us: they only get a sanity bound.
-_EML_MAX_HEADER_GROUP = 64 * 1024           # parsed fields: content-*, mime-version, subject, date, message-id
+# The stdlib structured-header parser (``email._header_value_parser``) is quadratic in the size of a header value whose
+# content is garbage (a run of tokens it cannot place: ', ', '@ ', '[ ', '> ', '\\ ', '(a)', ';' ... each one re-scans the
+# rest of the value), however the value is folded, but only for the fields our code reads structurally (names below).
+# It runs when the parser or our code FETCHES such a header, so the guard sits exactly there: a per-mail header factory
+# (``_GuardedHeaderRegistry``) charges a COST for every fetch and refuses a value before it is parsed. No guess about
+# where header blocks are (multipart/digest sub-parts, message/* parts, delivery-status chains ...): a header that is
+# never fetched is never parsed and costs nothing. Address lists (To/Cc/From) and References are never read by us (and
+# never re-folded, see ``_VerbatimPolicy``): they only get a sanity bound.
+#
+# COST MODEL (calibrated on measurement, python 3.13, this machine; scratch script ``calib.py``/``fuzz.py``): the unit is
+# one microsecond of worst-case stdlib parse time. A fetch of a value of n chars of which d are delimiters (the RFC 5322
+# specials ``( ) < > [ ] : ; @ \\ , . "`` plus '=' and white space) costs
+#     BASE + n // CHAR_DIV + LINEAR * d + QUAD[field] * d * n // 1000     (integers: exact, deterministic)
+# Garbage tokens are made of delimiters (d ~ n), so the model is ~quadratic where the stdlib is (measured
+# 1.2e-8 s * n^2 for '(a)' runs / 1.4e-8 for ';' or '@ ' runs in Content-Transfer-Encoding at 32 KiB, ~5.5 us per
+# garbage char below 128 chars); a legitimate header (d/n ~ 0.2) costs ~150 us for 70 bytes (measured 46 us), ~1 ms
+# for a 12-continuation RFC2231 file name (measured 2 ms for 4 KiB). The model was checked to be >= the measured
+# time for every shape x size of the calibration (see README). The stdlib parses a value on EVERY fetch (feedparser
+# and our accessors fetch Content-Type ~6-10 times per part): the registry counts every fetch, it memoizes nothing
+# (a memo held the parse trees, ~2000x the value size).
+_EML_MAX_HEADER_GROUP = 16 * 1024           # one parsed value / header group: legit maxima are ~1.5 KB (12-continuation RFC2231 name)
 _EML_MAX_OTHER_HEADER_GROUP = 1024 * 1024   # every other field
+_EML_SUBJECT_PARSE_MAX = 8 * 1024           # a longer Subject is truncated (not refused) before it is parsed; only the base name is used
 _EML_PARSED_PREFIXES = (b"content-", b"mime-version", b"subject", b"date", b"message-id")
 _EML_PARSED_PREFIXES_STR = tuple(p.decode("ascii") for p in _EML_PARSED_PREFIXES)
-# Legit Content-Type/Disposition values have < 20 ';' (an RFC2231-split 255-char filename about 10); the per-value size
-# cap does not bound the cost over many parts, so the summed size of all parsed values of one mail is bounded as well.
 _EML_PARSED_FIRST = frozenset(p[0] for p in _EML_PARSED_PREFIXES)
-_EML_MAX_PARSED_SEMICOLONS = 200
+_EML_COST_BUDGET = 9_000_000                # per mail: 9 s of worst-case parse time (measured worst accepted: README)
+_EML_COST_BASE = 40                         # per fetch (a legit tiny header measures 10-46 us)
+_EML_COST_CHAR_DIV = 4                      # 1 per 4 chars = 0.25 us/char (MIME-Version of punctuation measures 0.22 us/char; long atoms 0.013)
+_EML_COST_LINEAR = 10                       # per delimiter (garbage measures 5-10 us/char below 128 chars)
+# The quadratic coefficients are in 1/1000 us per (d * n):
+_EML_COST_QUAD_HEAVY = 30                   # Content-Type / -Disposition / -Transfer-Encoding (measured max 1.4e-8 s/char^2)
+_EML_COST_QUAD_MEDIUM = 10                  # MIME-Version, Message-ID (measured max 4.8e-9)
+_EML_COST_QUAD_LIGHT = 2                    # Subject, Date, Content-ID/-Description/-Language/-Location (measured max 1.6e-9 at 1 KiB)
+_EML_HEAVY_FIELDS = frozenset({"content-type", "content-disposition", "content-transfer-encoding"})
+_EML_MEDIUM_FIELDS = frozenset({"mime-version", "message-id"})
+_EML_DELIMITERS = '()<>[]:;@\\,."= \t\r\n'
+
+
+def _header_cost(lname: str, value: str) -> int:
+    """Model cost (microseconds of worst-case stdlib parse time) of ONE fetch of ``value`` of the field ``lname``."""
+    n = len(value)
+    d = sum(map(value.count, _EML_DELIMITERS))  # delimiters (C speed)
+    quad = (_EML_COST_QUAD_HEAVY if lname in _EML_HEAVY_FIELDS
+            else _EML_COST_QUAD_MEDIUM if lname in _EML_MEDIUM_FIELDS else _EML_COST_QUAD_LIGHT)
+    return _EML_COST_BASE + n // _EML_COST_CHAR_DIV + _EML_COST_LINEAR * d + quad * d * n // 1000
+
+
 _EML_MAX_LINES = 12_000_000                 # total lines ('\n', '\r', '\r\n') of one mail (memory ~ line count)
-_EML_MAX_PARSED_TOTAL = 2 * 1024 * 1024
-# The stdlib's cost is per parameter, not per byte (measured: ~7 ms for a 1.5 KB value with 150 ';' parameters, ~0.05 ms
-# for a plain 'text/plain'): each ';' counts as this many extra bytes against the per-mail total, so the 2 MiB budget
-# bounds the parse time (a few seconds) and not just the size.
-_EML_SEMICOLON_COST = 32
 _EML_MAX_RECOVERIES = 50                    # boundary recoveries (see _recover_multipart) per mail
 # stdlib header start (field name = printable ASCII without ':'; anchored at a line start), then the rest of the line
 # and every following line that starts with space/tab. Linear: the group is consumed once, no nested backtracking;
@@ -953,77 +986,121 @@ def _header_groups(data: bytes, start: int = 0, end: Optional[int] = None):
 
 
 class _EmlHeaderTooComplex(ValueError):
-    """A header value the stdlib parser must not be given (size / parameter count / per-mail total)."""
+    """A header value the stdlib parser must not be given (size / per-mail cost budget)."""
 
 
 class _GuardedHeaderRegistry(HeaderRegistry):
-    """Per-mail ``header_factory``: refuses an over-complex value BEFORE the stdlib parses it, wherever the parser or
-    our code fetches it (the stdlib calls the factory lazily, on every ``get_content_type()`` / ``msg[name]``).
+    """Per-mail ``header_factory``: charges every fetch of a structured field and refuses an over-complex value BEFORE
+    the stdlib parses it, wherever the parser or our code fetches it (the stdlib calls the factory lazily, on every
+    ``get_content_type()`` / ``msg[name]``, and parses on every call).
 
-    Names we read structurally (content-*, mime-version, subject, date, message-id): at most
-    ``_EML_MAX_PARSED_SEMICOLONS`` ';' and ``_EML_MAX_HEADER_GROUP`` bytes per value, ``_EML_MAX_PARSED_TOTAL`` bytes
-    summed over the mail (size + ``_EML_SEMICOLON_COST`` per ';'). A value is parsed (and counted) once per distinct
-    ``(name, value)``: fetching it again returns the same header object, so repeated lookups cost nothing and add
-    nothing. Every other name: only the ``_EML_MAX_OTHER_HEADER_GROUP`` size bound. One instance per ``extract_email_to_structure`` call: the counter is
-    the mail's own (a nested mail has its own call)."""
+    Names we read structurally (content-*, mime-version, subject, date, message-id): a value over
+    ``_EML_MAX_HEADER_GROUP`` is refused; a Subject over ``_EML_SUBJECT_PARSE_MAX`` is truncated to that before it is
+    parsed (never refused); every fetch adds ``_header_cost`` to ``cost`` and the fetch that takes the sum over
+    ``_EML_COST_BUDGET`` is refused. Nothing is memoized (each fetch costs what the stdlib really spends; a memo held
+    the parse trees, ~2000x the value size). Every other name: only the ``_EML_MAX_OTHER_HEADER_GROUP`` size bound.
+    One instance per ``extract_email_to_structure`` call: the counters are the mail's own (a nested mail has its own call)."""
 
     def __init__(self) -> None:
         super().__init__()
-        self._total = 0
-        self._memo: Dict[Tuple[str, str], Any] = {}
+        self.cost = 0        # summed model cost of all structured fetches of this mail
+        self.fetches = 0     # number of structured fetches (parses) of this mail
 
     def __call__(self, name: str, value: str) -> Any:
-        size = len(value)
-        if not name.lower().startswith(_EML_PARSED_PREFIXES_STR):
-            if size > _EML_MAX_OTHER_HEADER_GROUP:
+        lname = name.lower()
+        if not lname.startswith(_EML_PARSED_PREFIXES_STR):
+            if len(value) > _EML_MAX_OTHER_HEADER_GROUP:
                 raise _EmlHeaderTooComplex(
                     f"E-Mail enthält einen zu langen Kopfzeilenblock (> {_EML_MAX_OTHER_HEADER_GROUP // 1024} KiB)")
             return super().__call__(name, value)
-        key = (name, value)
-        hdr = self._memo.get(key)
-        if hdr is None:
-            semis = value.count(";")
-            if size > 256 and semis > _EML_MAX_PARSED_SEMICOLONS:
-                raise _EmlHeaderTooComplex(
-                    f"E-Mail enthält eine Kopfzeile mit zu vielen Parametern (> {_EML_MAX_PARSED_SEMICOLONS})")
-            if size > _EML_MAX_HEADER_GROUP:
-                raise _EmlHeaderTooComplex(
-                    f"E-Mail enthält einen zu langen Kopfzeilenblock (> {_EML_MAX_HEADER_GROUP // 1024} KiB)")
-            self._total += size + _EML_SEMICOLON_COST * semis
-            if self._total > _EML_MAX_PARSED_TOTAL:
-                raise _EmlHeaderTooComplex(
-                    f"E-Mail enthält zu viele Kopfzeilen mit strukturierten Feldern (> {_EML_MAX_PARSED_TOTAL // 1024} KiB)")
-            hdr = self._memo[key] = super().__call__(name, value)
-        return hdr
+        if lname == "subject" and len(value) > _EML_SUBJECT_PARSE_MAX:
+            value = value[:_EML_SUBJECT_PARSE_MAX]
+        if len(value) > _EML_MAX_HEADER_GROUP:
+            raise _EmlHeaderTooComplex(
+                f"E-Mail enthält einen zu langen Kopfzeilenblock (> {_EML_MAX_HEADER_GROUP // 1024} KiB)")
+        self.cost += _header_cost(lname, value)
+        self.fetches += 1
+        if self.cost > _EML_COST_BUDGET:
+            raise _EmlHeaderTooComplex(
+                f"E-Mail enthält zu viele Kopfzeilen mit strukturierten Feldern (> {_EML_COST_BUDGET // 1000} ms Parse-Aufwand)")
+        return super().__call__(name, value)
+
+
+class _VerbatimPolicy(policy.Compat32):
+    """Serialization policy for messages we re-emit (an embedded message/rfc822, a part re-parsed by boundary
+    recovery): the header lines go out exactly as they were stored. The stdlib policies re-FOLD every header line
+    over 78 chars through the structured parser (a 1 MiB unfolded ``To:`` costs ~30 s of address parsing, headers we
+    never read); this one is linear and byte-for-byte (original folds, 8-bit bytes) apart from the line separator."""
+
+    def fold(self, name, value):
+        return f"{name}: {value}{self.linesep}"
+
+    def fold_binary(self, name, value):
+        return f"{name}: {value}{self.linesep}".encode("utf-8", "surrogateescape")
+
+
+_VERBATIM = _VerbatimPolicy(verify_generated_headers=False)
 
 
 def _scan_eml_bytes(data: bytes) -> None:
     """O(n) raw-bytes pre-scan before the stdlib parses anything: a header group (a 'Name: value' line plus its folded
-    continuation lines) longer than ``_EML_MAX_HEADER_GROUP`` (fields we parse structurally) or
-    ``_EML_MAX_OTHER_HEADER_GROUP`` (all others) is refused wherever it stands in the data (the stdlib is
-    linear-to-quadratic per group and a 100 MB single header line should not even reach it). The parameter count and
-    the per-mail total are NOT decided here but by ``_GuardedHeaderRegistry``, where the parser really parses.
+    continuation lines) longer than ``_EML_MAX_HEADER_GROUP`` (fields we parse structurally, except Subject, which is
+    truncated instead) or ``_EML_MAX_OTHER_HEADER_GROUP`` (all others) is refused wherever it stands in the data (the
+    stdlib is linear-to-quadratic per group and a 100 MB single header line should not even reach it). The per-mail
+    cost is NOT decided here but by ``_GuardedHeaderRegistry``, where the parser really parses.
     Normal mails (long base64 bodies, long To:/References: lists, many short lines) pass."""
     for start, gend, name in _header_groups(data):
         size = gend - start
         if size <= _EML_MAX_HEADER_GROUP:
             continue
         # the first byte rules out almost every long group before the (slower) prefix check
-        parsed = data[start] | 0x20 in _EML_PARSED_FIRST and name.lower().startswith(_EML_PARSED_PREFIXES)
+        parsed = (data[start] | 0x20 in _EML_PARSED_FIRST and name.lower().startswith(_EML_PARSED_PREFIXES)
+                  and not name.lower().startswith(b"subject"))
         limit = _EML_MAX_HEADER_GROUP if parsed else _EML_MAX_OTHER_HEADER_GROUP
-        if size > limit and parsed:   # which limit a huge parsed group breaks first (same order as the factory)
-            if size > _EML_MAX_PARSED_TOTAL:
-                raise ValueError(
-                    f"E-Mail enthält zu viele Kopfzeilen mit strukturierten Feldern (> {_EML_MAX_PARSED_TOTAL // 1024} KiB)")
-            if data.count(b";", start, gend) > _EML_MAX_PARSED_SEMICOLONS:
-                raise ValueError(f"E-Mail enthält eine Kopfzeile mit zu vielen Parametern (> {_EML_MAX_PARSED_SEMICOLONS})")
         if size > limit:
             raise ValueError(f"E-Mail enthält einen zu langen Kopfzeilenblock (> {limit // 1024} KiB)")
 
 
-# A boundary delimiter line as RFC 2046 writes it: '--' + 1..70 boundary characters (bchars without space), optionally
-# followed by the closing '--'. Used to RECOVER the boundary of a multipart whose declared one is missing/unusable.
-_RE_DELIMITER_LINE = re.compile(r"(?:\A|[\r\n])--([0-9A-Za-z'()+_,./:=?-]{1,70})[ \t]*(?=[\r\n]|\Z)")
+# A boundary token as RFC 2046 allows it: 1..70 printable ASCII characters without space (bchars plus the characters
+# some mailers use unquoted, e.g. '@', '$', '!'). Used to RECOVER the boundary of a multipart whose declared one is
+# missing/unusable.
+_RE_BOUNDARY_TOKEN = re.compile(r"[\x21-\x7e]{1,70}")
+_RE_LINE_START_DASHES = re.compile(r"(?:\A|[\r\n])--([^\r\n]*)")
+_RE_LINE_BREAKERS = re.compile(r"[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")   # everything str.splitlines() splits on
+
+
+def _find_boundary(payload: str) -> Optional[str]:
+    """The boundary of a multipart body whose declared boundary is unusable, or ``None``.
+
+    Candidate = the FIRST line of the body that starts with ``--`` and is no signature separator (``-- `` or a bare
+    ``--``); its token is the rest of the line without trailing whitespace and without a closing ``--``. It is accepted
+    only when consistent: 1..70 printable non-space ASCII characters, and the same token is a delimiter line
+    (``--token``, optionally with a closing ``--``) at least twice, or once as the closing ``--token--``. A boundary
+    that contains characters the stdlib refuses unquoted (``@ $ !``), or that an inner multipart's delimiters
+    (``--alt``) would shadow, is thus found by position, not by the characters it is made of."""
+    cand = None
+    for m in _RE_LINE_START_DASHES.finditer(payload):
+        rest = m.group(1).rstrip(" \t")
+        if not rest or m.group(1)[:1] in " \t":      # '--' alone / '-- ' / '--  text': a signature separator
+            continue
+        cand = rest
+        break
+    if cand is None:
+        return None
+    token = cand[:-2] if cand.endswith("--") else cand
+    if _RE_BOUNDARY_TOKEN.fullmatch(token) is None:
+        return None
+    pat = re.compile(r"(?:\A|[\r\n])--" + re.escape(token) + r"(--)?[ \t]*(?=[\r\n]|\Z)")
+    delimiters = 0
+    for m in pat.finditer(payload):
+        if m.group(1) or delimiters >= 1:
+            return token
+        delimiters += 1
+    return None
+
+
+def _strip_line_breakers(v: str) -> str:
+    return _RE_LINE_BREAKERS.sub("", v)
 
 
 def _is_broken_multipart(part) -> bool:
@@ -1033,29 +1110,33 @@ def _is_broken_multipart(part) -> bool:
 def _recover_multipart(part, pol):
     """Re-parse ``part`` (``multipart/*`` that the stdlib could not split: the declared boundary is missing, empty,
     wrong, or an RFC-valid token the stdlib does not read unquoted, e.g. ``B1X'``) with the boundary found in its own
-    body: the first line that is ``--`` + 1..70 boundary characters (a trailing ``--``, the closing form, is
-    stripped). Returns the new, really multipart message with at least one part, or ``None`` (``part`` then stays
-    as it was, apart from its boundary parameter)."""
-    payload = part.get_payload()
-    if not isinstance(payload, str):
+    body (``_find_boundary``). Returns the new, really multipart message with at least one part, or ``None`` (``part``
+    then stays as it was, apart from its boundary parameter). Anything unexpected (a parameter value the header API
+    refuses, ...) is ``None`` too: the caller's stub path, never the whole mail lost. Refusals of the header guard and
+    RecursionError propagate."""
+    try:
+        payload = part.get_payload()
+        if not isinstance(payload, str):
+            return None
+        cand = _find_boundary(payload)
+        if cand is None:
+            return None
+        # The Content-Type is rebuilt (not ``set_param``: that cannot replace a ``boundary=""`` the header object has
+        # normalised away); the boundary is quoted, other string parameters are kept (line-breaking characters are
+        # dropped: the header API refuses a value that ``splitlines()`` would split).
+        def q(v: str) -> str:
+            return '"%s"' % _strip_line_breakers(v).replace("\\", "\\\\").replace('"', '\\"')
+        extra = "".join("; %s=%s" % (_strip_line_breakers(k), q(v))
+                        for k, v in part.get_params()[1:] if k.lower() != "boundary" and isinstance(v, str) and k)
+        part.replace_header("Content-Type", '%s%s; boundary=%s' % (part.get_content_type(), extra, q(cand)))
+        fixed = BytesParser(policy=pol).parsebytes(part.as_bytes(policy=_VERBATIM))
+        if fixed.is_multipart() and fixed.get_payload():
+            return fixed
         return None
-    m = _RE_DELIMITER_LINE.search(payload)
-    if m is None:
+    except (_EmlHeaderTooComplex, RecursionError):
+        raise
+    except Exception:
         return None
-    cand = m.group(1)
-    if cand.endswith("--"):
-        cand = cand[:-2]
-    if not cand:
-        return None
-    # The Content-Type is rebuilt (not ``set_param``: that cannot replace a ``boundary=""`` the header object has
-    # normalised away); the boundary characters need no escaping, other string parameters are kept.
-    extra = "".join('; %s="%s"' % (k, v.replace("\\", "\\\\").replace('"', '\\"'))
-                    for k, v in part.get_params()[1:] if k.lower() != "boundary" and isinstance(v, str) and k)
-    part.replace_header("Content-Type", '%s%s; boundary="%s"' % (part.get_content_type(), extra, cand))
-    fixed = BytesParser(policy=pol).parsebytes(part.as_bytes())
-    if fixed.is_multipart() and fixed.get_payload():
-        return fixed
-    return None
 
 
 def _repair_multiparts(msg, pol, data_len: int):
@@ -1148,6 +1229,15 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
             logger.warning("Anhang nicht importierbar (%s)", type(e).__name__)  # never names or messages (PII)
             return _not_importable(name, reason=str(e))
 
+    def _charge_rtf(specials: int) -> bool:
+        """Work charge for decoding an RTF with ``specials`` tokens (~0.75 us each in pure Python); False when the
+        work budget cannot pay it (the RTF is then 'zu komplex', nothing is charged)."""
+        work = specials * _RTF_WORK_PER_SPECIAL
+        if work > budget.work_remaining:
+            return False
+        budget.take_work(work)
+        return True
+
     def _msg_children(message, depth: int, folder_depth: int) -> List[Dict[str, Any]]:
         """Body + attachments of one Outlook message (the file itself or an embedded message)."""
         out: List[Dict[str, Any]] = []
@@ -1162,6 +1252,10 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
 
         room = budget.read_room
         work_bound = budget.work_bound
+        try:
+            message.rtf_charge = _charge_rtf     # the de-encapsulation of an RTF is charged to the work budget
+        except AttributeError:
+            pass
         try:
             body = message.main_body(cap=room)
         except msg_reader.MsgTooLarge:
@@ -1412,7 +1506,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                     # Attached mail: hand the inner message over as a nested .eml container.
                     inner = part.get_payload(0) if part.is_multipart() else None
                     try:
-                        content = inner.as_bytes() if inner is not None else None
+                        content = inner.as_bytes(policy=_VERBATIM) if inner is not None else None
                     except Exception:
                         content = None
                     if not fname:

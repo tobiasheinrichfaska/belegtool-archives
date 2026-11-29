@@ -344,20 +344,21 @@ def test_real_path_depth_limit_23_folders_plus_leaf():
     assert _depth_of(tree) - 1 == 23  # folder levels and _names(tree)[-1] == "d23_x.pdf"
 
 
-def _parsed_values(total: int, each: int = 60 * 1024):
-    """Distinct Content-Type values (no ';', each below the 64 KiB group cap) whose sizes add up to exactly ``total``."""
-    sizes = [each] * (total // each) + ([total % each] if total % each else [])
-    return [("%06d" % i) + "a" * (sz - 6) for i, sz in enumerate(sizes)]
-
-
-def test_real_parsed_header_total_just_under_passes_and_just_over_is_rejected():
-    # The total is counted where the stdlib parses (the per-mail guarded header factory), not in a raw pre-scan.
-    limit = archives._EML_MAX_PARSED_TOTAL
-    assert limit == 2 * 1024 * 1024
+def test_real_parsed_header_cost_just_at_the_budget_passes_and_one_more_unit_is_rejected(monkeypatch):
+    # ADAPTED (cost model, integers: exact): the cost is counted where the stdlib parses (the per-mail guarded header
+    # factory), not in a raw pre-scan. A fetch whose cost brings the sum exactly to the budget passes; one unit less
+    # budget refuses it.
+    value = "text/plain; charset=utf-8"
+    cost = archives._header_cost("content-type", value)
+    monkeypatch.setattr(archives, "_EML_COST_BUDGET", 5 * cost)
     reg = archives._GuardedHeaderRegistry()
-    for v in _parsed_values(limit):
-        reg("Content-Type", v)                                               # exactly at the limit: accepted
+    for _ in range(5):
+        reg("Content-Type", value)                                           # exactly at the budget: accepted
+    assert reg.cost == 5 * cost
+    with pytest.raises(ValueError, match="zu viele Kopfzeilen mit strukturierten Feldern"):
+        reg("Content-Type", value)
+    monkeypatch.setattr(archives, "_EML_COST_BUDGET", 5 * cost - 1)
     reg = archives._GuardedHeaderRegistry()
     with pytest.raises(ValueError, match="zu viele Kopfzeilen mit strukturierten Feldern"):
-        for v in _parsed_values(limit + 1):
-            reg("Content-Type", v)
+        for _ in range(5):
+            reg("Content-Type", value)

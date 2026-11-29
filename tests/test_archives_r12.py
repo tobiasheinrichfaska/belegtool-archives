@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: Copyright (C) 2026 Tobias Heinrich
-"""Round 12: EML header-group limit by field name (structured headers 64 KiB, others 1 MiB), calendar stub noise."""
+"""Round 12: EML header-group limit by field name (structured headers 16 KiB, others 1 MiB; Subject: truncated, not refused), calendar stub noise."""
 import pytest
 
 from belegtool_archives import archives
@@ -33,24 +33,25 @@ def test_references_with_3000_ids_passes():
 
 
 def test_content_type_unfolded_params_rejected():
-    assert "zu vielen Parametern (> 200)" in _rejected(
+    assert "zu langen Kopfzeilenblock (> 16 KiB)" in _rejected(
         HDR + b"Content-Type: text/plain; " + b"; ".join(b"p%d=v" % i for i in range(80_000)) + b"\r\n\r\nbody")
 
 
 def test_content_type_folded_params_rejected():
     items = [b"p%d=v" % i for i in range(80_000)]
     folded = b";\r\n ".join(b"; ".join(items[i:i + 40]) for i in range(0, len(items), 40))
-    assert "zu vielen Parametern (> 200)" in _rejected(HDR + b"Content-Type: text/plain; " + folded + b"\r\n\r\nbody")
+    assert "zu langen Kopfzeilenblock (> 16 KiB)" in _rejected(HDR + b"Content-Type: text/plain; " + folded + b"\r\n\r\nbody")
 
 
 def test_header_name_is_case_insensitive():
-    assert "zu vielen Parametern (> 200)" in _rejected(
+    assert "zu langen Kopfzeilenblock (> 16 KiB)" in _rejected(
         HDR + b"CONTENT-disposition: attachment; " + b"x=1; " * 20_000 + b"\r\n\r\nbody")
 
 
-def test_subject_70k_rejected():
-    assert "zu langen Kopfzeilenblock (> 64 KiB)" in _rejected(
-        b"From: a@b.de\r\nSubject: " + b"s" * 70_000 + b"\r\n\r\nbody")
+def test_subject_70k_is_truncated_not_rejected():
+    assert _passes(b"From: a@b.de\r\nSubject: " + b"s" * 70_000 + b"\r\n\r\nbody")   # was refused at 64 KiB
+    assert "zu langen Kopfzeilenblock (> 16 KiB)" in _rejected(
+        b"From: a@b.de\r\nContent-ID: " + b"s" * 70_000 + b"\r\n\r\nbody")
 
 
 def test_unknown_header_2mib_rejected():

@@ -353,15 +353,16 @@ def _two_values(total: int):
     return "a" * n1, "b" * (total - n1)
 
 
-def test_parsed_header_groups_totalling_exactly_the_budget_pass_and_one_more_is_refused(monkeypatch):
-    """The summed size of all parsed header values may equal _EML_MAX_PARSED_TOTAL; one byte more is refused (counted by
-    the per-mail guarded header factory, where the stdlib parses)."""
-    monkeypatch.setattr(archives, "_EML_MAX_PARSED_TOTAL", 100)
+def test_parsed_header_fetches_totalling_exactly_the_budget_pass_and_one_more_unit_is_refused(monkeypatch):
+    """ADAPTED (cost model): the summed model cost of all structured fetches may equal _EML_COST_BUDGET; one unit more is
+    refused (counted by the per-mail guarded header factory, where the stdlib parses)."""
     subject, date = _two_values(100)
+    total = archives._header_cost("subject", subject) + archives._header_cost("date", date)
+    monkeypatch.setattr(archives, "_EML_COST_BUDGET", total)
     reg = archives._GuardedHeaderRegistry()
     reg("Subject", subject)
     reg("Date", date)
-    subject, date = _two_values(101)
+    monkeypatch.setattr(archives, "_EML_COST_BUDGET", total - 1)
     reg = archives._GuardedHeaderRegistry()
     reg("Subject", subject)
     with pytest.raises(ValueError, match="zu viele Kopfzeilen"):
@@ -371,11 +372,12 @@ def test_parsed_header_groups_totalling_exactly_the_budget_pass_and_one_more_is_
         archives.extract_email_to_structure(raw)
 
 
-def test_content_type_with_exactly_the_semicolon_cap_passes_and_one_more_is_refused():
-    """A parsed header group may carry exactly _EML_MAX_PARSED_SEMICOLONS (200) ';' parameters; 201 are refused."""
-    cap = archives._EML_MAX_PARSED_SEMICOLONS
-    ok = b"Content-Type: text/plain" + b";a=b" * cap + b"\r\n\r\nbody\r\n"
-    archives.extract_email_to_structure(ok)
-    bad = b"Content-Type: text/plain" + b";a=b" * (cap + 1) + b"\r\n\r\nbody\r\n"
-    with pytest.raises(ValueError, match="zu vielen Parametern"):
-        archives.extract_email_to_structure(bad)
+def test_content_type_value_with_exactly_the_group_cap_passes_and_one_more_char_is_refused():
+    """ADAPTED (the ';' count cap is subsumed by the cost model): a parsed value may be exactly _EML_MAX_HEADER_GROUP
+    chars long (the per-value cap); one more is refused. The budget is raised so only the cap decides."""
+    cap = archives._EML_MAX_HEADER_GROUP
+    reg = archives._GuardedHeaderRegistry()
+    prefix = "text/plain; a="
+    reg("Content-Type", prefix + "x" * (cap - len(prefix)))
+    with pytest.raises(ValueError, match=r"zu langen Kopfzeilenblock \(> 16 KiB\)"):
+        reg("Content-Type", prefix + "x" * (cap - len(prefix) + 1))

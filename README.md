@@ -194,7 +194,7 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
 - MSG: the body is chosen in the order HTML (0x1013, bytes as stored), then HTML unwrapped from an encapsulated RTF (`\fromhtml1`),
   then plain text turned into minimal HTML, then the raw RTF as `.rtf`. An ordinary, non-encapsulated RTF is not converted.
 - MSG: if the HTML or RTF body is too large for the remaining budget, the plain text is used instead. The same holds for an
-  encapsulated RTF with more than 2 000 000 braces and control words (decoding costs about 1 microsecond each): it is not unwrapped.
+  encapsulated RTF with more than 2 000 000 braces and control words (decoding costs about 1 microsecond each): it is not unwrapped. Every RTF decode is also charged to the work budget with 256 work bytes per special (1.9 M specials = ~486 MB of the 2000 MB cap: about 4 such messages per import); a decode the budget cannot pay is refused like the cap (`RTF zu komplex`).
 
 **EML limits:** the first three are checked on the raw bytes before the MIME tree is built, the guarded header factory below while it is built. A mail that exceeds one of them fails as a whole: a
 top-level `.eml` raises `ValueError`, and a nested one becomes a stub carrying that message.
@@ -205,37 +205,46 @@ top-level `.eml` raises `ValueError`, and a nested one becomes a stub carrying t
   has about 8.9 million lines and passes. The cap is a ceiling, not a typical cost: a mail just below it (tiny lines) can still need about
   0.8 to 1 GB of resident memory (70 to 90 bytes per line), so size the hosts for that peak;
 - a header group longer than its limit. A header group is a line that starts like a header field (`Name:`) plus all following lines that
-  start with a space or tab, however the value is folded. The limit depends on the field name: 64 KiB for the fields the importer parses
-  itself (names starting with `Content-`, plus `MIME-Version`, `Subject`, `Date`, `Message-ID`), 1 MiB for every other field (long
+  start with a space or tab, however the value is folded. The limit depends on the field name: 16 KiB for the fields the importer parses
+  itself (names starting with `Content-`, plus `MIME-Version`, `Date`, `Message-ID`), 1 MiB for every other field (and for `Subject`, which is truncated, not refused, see below) (long
   `To:`/`Cc:` lists, `References:`, `X-` headers). Body text is only affected when a line there looks like a header field and is longer
   than its limit together with its continuation lines (for example a minified 190 KB line that starts with `Note:` is judged by the
   1 MiB rule). Long pretty-printed bodies and CSV bodies with many short lines pass.
 
-**Guarded header factory** (the parameter and total budgets): the standard library parses structured header values lazily and in
-quadratic time (parameter lists, folded values), and it does so wherever it reads a header: for every part while it builds the tree
-(`multipart/digest` sub-parts, `message/rfc822`, `message/partial`, `message/global`, `message/news`, delivery-status chains ...), and
-again when the importer asks for a file name or type. Instead of guessing where header blocks are, every mail is parsed with its own
-header factory that checks a value **before** the standard library parses it. For the fields the importer parses itself (`Content-*`,
-`MIME-Version`, `Subject`, `Date`, `Message-ID`):
+**Guarded header factory (cost model):** the standard library parses structured header values lazily, on **every** fetch (feedparser and the
+importer read `Content-Type` about 6 to 10 times per part), and in quadratic time when the value is garbage (runs of `, `, `@ `, `[ `, `> `,
+`\ `, `(a)`, `;` tokens: one 60 KB `Content-Type` = 13 s, a 60 KB `Content-Transfer-Encoding` of `@ ` = 58 s). Every mail is parsed with its own
+header factory that charges each fetch and refuses a value **before** the standard library parses it. For the fields the importer parses itself
+(`Content-*`, `MIME-Version`, `Subject`, `Date`, `Message-ID`):
 
-- a value with more than 200 `;` characters is refused (legitimate `Content-Type`/`Content-Disposition` values have fewer than 20; an
-  RFC 2231 filename split into 31 pieces has 31), and so is a value longer than 64 KiB;
-- all parsed values of one mail together may add up to 2 MiB, counted as the value's length plus 32 per `;` (the cost is per parameter, not per
-  byte: this keeps the budget at a few seconds of parse time). A value is parsed, and counted, once: the same value again (every part
-  of a mail with `Content-Type: text/plain; charset=utf-8`) costs nothing;
-- every other field (`To:`, `Cc:`, `References:`, `X-`) only has the 1 MiB size limit above.
+- cost of one fetch, in microseconds of worst-case parse time on the calibration machine (CPython 3.13): `40 + n/4 + 10*d + q*d*n/1000`, with
+  `n` the length, `d` the number of delimiters (`( ) < > [ ] : ; @ \ , . " =`, white space) and `q` = 30 for `Content-Type`,
+  `Content-Disposition`, `Content-Transfer-Encoding`, 10 for `MIME-Version`, `Message-ID`, 2 for the rest. Garbage has `d ~ n` (quadratic, like the
+  parser: measured up to 1.4e-8 s * n^2); a legitimate value has `d/n` of 0.1 to 0.3 (`application/pdf; name="invoice.pdf"` costs ~100,
+  measured 46; a 12-continuation RFC 2231 file name ~1.6 ms per fetch);
+- one value may have at most 16 KiB (legitimate maxima: a 255-character RFC 2231 name in 12 pieces ~1.5 KB, a boundary 70 characters);
+- all fetches of one mail together may cost 9 000 000 (9 s). Nothing is memoized: a repeated value is charged again, and no parse tree is
+  kept. Measured: 5000 parts with `Content-Type` + `Content-Disposition` cost 2.5 M, 500 attachments with 12-piece names ~3 M, a newsletter with 300
+  `cid` images or a `Content-Type` with 20 parameters are far below. The worst accepted attack shapes parse for at most about 9 s (table in the
+  audit notes: 0.5 to 16 KiB garbage values, all of them below the budget in model and measurement);
+- a `Subject` longer than 8 KiB is truncated to 8 KiB before it is parsed (only the base name is used); it never refuses the mail (up to the 1 MiB
+  sanity bound of unparsed fields);
+- every other field (`To:`, `Cc:`, `References:`, `X-`) only has the 1 MiB size limit above. Re-serialized messages (an embedded `message/rfc822`, a
+  part re-parsed by boundary recovery) are written with the header lines **as stored** (no re-folding): the standard library's default would run
+  every header line over 78 characters through the structured parser (a 1 MiB unfolded `To:` = 29 s). Only the line separator is normalised.
 
-A header line that nobody reads is never parsed and is not counted (a flood of 100 000 `Date:` lines in a part's header block costs a
-linear scan only; the line cap above bounds its size). Text bodies, attachments and pasted mbox text can hold any number of
-`Date:`-like lines. A violation raises the same `ValueError` as the pre-scan limits (top-level `.eml`) or becomes the stub's reason
-(nested `.eml`); the texts are in [Error messages](#error-messages).
+A header line that nobody reads is never parsed and is not counted. A violation raises the same `ValueError` as the pre-scan limits (top-level `.eml`)
+or becomes the stub's reason (nested `.eml`); the texts are in [Error messages](#error-messages). The budget is per mail: every nested mail has its own.
 
-**Boundary recovery:** a `multipart/*` whose declared boundary is missing, empty, wrong, or a valid token the standard library does not
-read unquoted (`boundary=B1X'`, `boundary=B=1`) is not split by the parser. The importer then looks in the raw body for the first line
-that is `--` followed by 1 to 70 boundary characters (`[0-9A-Za-z'()+_,./:=?-]`, nothing else on the line; a trailing `--`, the closing
-delimiter, is removed), sets that as the boundary and parses the part again. If this yields at least one part, the mail is imported
-normally and **no stub is added**. Otherwise the old behaviour stays (raw text as body plus the `MIME-Struktur nicht lesbar` stub). Each part
-is tried once, at most 50 parts per mail, and together the re-parsed parts may not exceed about twice the size of the mail.
+**Boundary recovery:** a `multipart/*` whose declared boundary is missing, empty, wrong, or a token the standard library does not read unquoted
+(`boundary=B1X'`, `boundary=B/@X`, `=_Part$1`) is not split by the parser. The importer then takes the FIRST line of the body that starts with `--`
+and is not a signature separator (`-- ` or a bare `--`); its token (rest of the line without trailing white space and a closing `--`) must be 1 to 70
+printable ASCII characters without space (any of them, `@ $ !` included) and consistent: the same token is a delimiter line (`--token`, optional closing
+`--`) at least twice, or once as the closing `--token--`. Otherwise recovery is aborted (an inner `--alt` is never picked instead). The boundary is
+set (quoted) and the part parsed again; with at least one part the mail is imported normally and **no stub is added**. Any error during recovery (e.g. a
+parameter value with a line-breaking character such as form feed, U+0085, U+2028, which are dropped from re-set parameters) falls back to the raw text
+body plus the `MIME-Struktur nicht lesbar` stub. Each part is tried once, at most 50 parts per mail, and together the re-parsed parts may not exceed about
+twice the size of the mail.
 
 **Other notes:**
 
@@ -272,7 +281,8 @@ is tried once, at most 50 parts per mail, and together the re-parsed parts may n
 | MSG: compressed RTF read / decoded RTF | 32 MB / 32 MB |
 | MSG: properties of a message / of one attachment | 4 MB / 1 MB |
 | EML: lines in one mail | 12 000 000 |
-| MSG: RTF specials (`{`, `}`, `\`) per body | 2 000 000 (more: the plain text body, else the raw `.rtf`, is used) |
+| MSG: RTF specials (`{`, `}`, `\`) per body | 2 000 000 (more: the plain text body, else the raw `.rtf`, is used); each decode charges 256 work bytes per special |
+| EML: parsed header value / header cost per mail | 16 KiB / 9 000 000 (model microseconds) |
 
 Declared sizes (ZIP, TAR) are only a cheap pre-check. The bytes that actually decode are charged to the budget.
 
@@ -287,8 +297,8 @@ Declared sizes (ZIP, TAR) are only a cheap pre-check. The bytes that actually de
 - `ZIP-Archiv würde unkomprimiert <size> belegen (Limit: ...)`, `TAR-Archiv würde unkomprimiert ...`, `... überschreitet beim Entpacken das Limit von ...`
   and `... Gesamtmenge entpackter Daten überschreitet das Limit (...)`: declared or actual size over the byte or work cap.
 - `Container zu groß (Limit: ...)`: the top-level input is over twice the byte cap.
-- `E-Mail hat zu viele Zeilen (> 12000000)`, `E-Mail enthält zu viele Teile (> 10000)`, `E-Mail enthält zu viele Kopfzeilen mit strukturierten Feldern (> 2048 KiB)`,
-  `E-Mail enthält einen zu langen Kopfzeilenblock (> <n> KiB)`, `E-Mail enthält eine Kopfzeile mit zu vielen Parametern (> 200)`.
+- `E-Mail hat zu viele Zeilen (> 12000000)`, `E-Mail enthält zu viele Teile (> 10000)`, `E-Mail enthält zu viele Kopfzeilen mit strukturierten Feldern (> 9000 ms Parse-Aufwand)` (the figure was `2048 KiB` before the cost model),
+  `E-Mail enthält einen zu langen Kopfzeilenblock (> <n> KiB)`. The text about too many parameters (`> 200`) is gone: the cost model subsumes it.
 - `MSG-Unterstützung nicht installiert (optionale Pakete olefile, compressed-rtf)`: a top-level `.msg` without the extra `msg`.
 - `Pfad ist keine reguläre Datei`, `Datei nicht gefunden oder nicht lesbar`: path arguments.
 

@@ -17,7 +17,7 @@ import datetime as _dt
 import html as _html
 import io
 import struct
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 try:  # optional extra "msg": without it .msg degrades to "nicht importierbar"
     import olefile
@@ -363,6 +363,10 @@ class MsgMessage:
             raise MsgTooLarge("RTF größer als erlaubt")
         return value
 
+    # Optional ``charge(specials) -> bool`` of the caller's work budget, asked before an RTF is de-encapsulated (see
+    # ``rtf_deencap.deencapsulate``); False = refused, reported like the complexity cap (``rtf_too_complex``).
+    rtf_charge: Optional[Callable[[int], bool]] = None
+
     def rtf_overflow(self) -> int:
         """Bytes an RTF decode produced before it hit its output cap (0 if none did, also when the size checks
         refused it before any decoding) — work the caller may charge, once."""
@@ -385,7 +389,8 @@ class MsgMessage:
             rtf = self.rtf_body
             try:
                 # An RTF without \ansicpg takes the message's code page, not cp1252.
-                self._cache["deencap"] = (rtf_deencap.deencapsulate(rtf, default_cp=self._message_codepage)
+                self._cache["deencap"] = (rtf_deencap.deencapsulate(rtf, default_cp=self._message_codepage,
+                                                                    charge=self.rtf_charge)
                                           if rtf else None)
             except rtf_deencap.RtfTooComplex:
                 self._cache["deencap"] = None

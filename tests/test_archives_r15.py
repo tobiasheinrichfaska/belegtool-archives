@@ -91,11 +91,10 @@ def _att(body: bytes) -> bytes:
 
 @pytest.fixture
 def small(monkeypatch):
-    """Scaled limits: 2 KiB summed parsed headers, 1 KiB / 4 KiB group caps, 20 parameters."""
-    monkeypatch.setattr(archives, "_EML_MAX_PARSED_TOTAL", 2048)
+    """Scaled limits (ADAPTED, cost model): 4 ms of model parse cost per mail, 1 KiB / 4 KiB group caps."""
+    monkeypatch.setattr(archives, "_EML_COST_BUDGET", 4000)
     monkeypatch.setattr(archives, "_EML_MAX_HEADER_GROUP", 1024)
     monkeypatch.setattr(archives, "_EML_MAX_OTHER_HEADER_GROUP", 4096)
-    monkeypatch.setattr(archives, "_EML_MAX_PARSED_SEMICOLONS", 20)
 
 
 def _rejected(raw: bytes) -> bool:
@@ -128,9 +127,10 @@ def _params(n, glue=b";a=bcdefgh"):
 LONG = b"Date: 2024-01-01 entry\r\n" * 200
 
 
+# ADAPTED (cost model): the two Subject cases use Content-Disposition: a Subject is truncated before it is parsed, not refused.
 @pytest.mark.parametrize("label,raw", _cases([
-    ("long single header line", HDR + b"Subject: " + b"a" * 2000 + b"\r\n\r\nx"),
-    ("folded lines", HDR + b"Subject: a\r\n" + b" b\r\n" * 600 + b"\r\nx"),
+    ("long single header line", HDR + b"Content-Disposition: " + b"a" * 2000 + b"\r\n\r\nx"),
+    ("folded lines", HDR + b"Content-Disposition: a\r\n" + b" b\r\n" * 600 + b"\r\nx"),
     ("whitespace continuations", HDR + b"Content-Type: text/plain;\r\n" + b" \r\n" * 600 + b"\r\nx"),
     ("many params", HDR + b"Content-Type: text/plain" + _params(30) + b"\r\n\r\nx"),
     ("many params folded", HDR + b"Content-Type: text/plain" + _params(30, b";\r\n a=bcdefgh") + b"\r\n\r\nx"),

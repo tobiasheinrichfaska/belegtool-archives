@@ -137,13 +137,13 @@ def test_too_many_semicolons_in_one_line_rejected():
 
 
 def test_long_folded_header_rejected():
-    raw = HDR + b"Subject: s\r\n" + b" f\r\n" * 25000 + b"\r\nbody"
+    raw = HDR + b"Content-Disposition: s\r\n" + b" f\r\n" * 25000 + b"\r\nbody"
     with pytest.raises(ValueError, match="E-Mail"):
         archives.extract_email_to_structure(raw)
 
 
 def test_whitespace_only_lines_rejected():
-    raw = HDR + b"  \r\n" * 30000 + b"\r\nbody"  # r11: whitespace-only continuation lines of a HEADER
+    raw = HDR + b"Content-Type: x\r\n" + b"  \r\n" * 30000 + b"\r\nbody"  # r11: whitespace-only continuation lines of a HEADER
     with pytest.raises(ValueError, match="E-Mail"):
         archives.extract_email_to_structure(raw)
 
@@ -154,7 +154,7 @@ def test_many_tiny_body_lines_pass():
 
 
 def test_hostile_nested_eml_degrades_to_a_stub():
-    raw = HDR + b"Subject: s\r\n" + b" f\r\n" * 25000 + b"\r\nbody"
+    raw = HDR + b"Content-Disposition: s\r\n" + b" f\r\n" * 25000 + b"\r\nbody"
     res = archives.extract_zip_to_structure(_zip([("m.eml", raw)]))
     assert "nicht importierbar" in res[0]["name"]
 

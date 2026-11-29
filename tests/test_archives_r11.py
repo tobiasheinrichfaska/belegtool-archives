@@ -63,17 +63,18 @@ def test_folded_params_attack_is_rejected():
     # 80k parameters, folded every 40 items: no physical line is long, but the header group is ~0.8 MB.
     items = [b"p%d=v" % i for i in range(80_000)]
     folded = b";\r\n ".join(b"; ".join(items[i:i + 40]) for i in range(0, len(items), 40))
-    assert "zu vielen Parametern" in _rejected(HDR + b"Content-Type: text/plain; " + folded + b"\r\n\r\nbody")
+    assert "zu langen Kopfzeilenblock (> 16 KiB)" in _rejected(HDR + b"Content-Type: text/plain; " + folded + b"\r\n\r\nbody")
 
 
 def test_whitespace_continuation_header_block_is_rejected():
-    assert "zu viele Kopfzeilen mit strukturierten Feldern" in _rejected(
+    # a Subject is truncated, not refused, up to the 1 MiB sanity bound of unparsed fields (3 MB here)
+    assert "zu langen Kopfzeilenblock (> 1024 KiB)" in _rejected(
         HDR + b"Subject: s\r\n" + b" \r\n" * 1_000_000 + b"\r\nbody")
 
 
 def test_long_folded_header_rejected_by_size():
-    assert "zu langen Kopfzeilenblock (> 64 KiB)" in _rejected(
-        HDR + b"Subject: s\r\n" + b" " + b"f" * 70_000 + b"\r\n\r\nbody")
+    assert "zu langen Kopfzeilenblock (> 16 KiB)" in _rejected(
+        HDR + b"Content-Type: s\r\n" + b" " + b"f" * 70_000 + b"\r\n\r\nbody")
 
 
 def test_pretty_json_body_passes():
@@ -96,22 +97,23 @@ def test_minified_8bit_html_line_judged_by_the_same_rule():
     assert _passes(HDR + b"\r\n" + line)  # no field-name-like prefix: not a header group
     assert _passes(HDR + b"\r\nNote:" + line)  # r12: unparsed field name, 190 KB < 1 MiB sanity bound
     # starts like a parsed header: one group of 190 KB
-    assert "zu langen Kopfzeilenblock (> 64 KiB)" in _rejected(HDR + b"\r\nSubject:" + line)
+    assert "zu langen Kopfzeilenblock (> 16 KiB)" in _rejected(HDR + b"\r\nContent-Type:" + line)
+    assert _passes(HDR + b"\r\nSubject:" + line)   # a Subject is truncated before it is parsed, never refused
 
 
 def test_adversarial_inputs_get_the_expected_verdict():
     # Scaled-down versions of the 100 MB adversarial inputs (measured: the pre-scan stays linear, 100 MB in a few
     # seconds). Only verdicts are asserted, no wall-clock; each input is built and released inside the loop.
     cases = [(lambda: b"a" * 8_000_000, True),
-             (lambda: b"Subject: a\r\n" + b" b\r\n" * 200_000 + b"\r\n", False),
-             (lambda: b"Subject: s\r\n" + b" \r\n" * 100_000, False),
+             (lambda: b"Content-Type: a\r\n" + b" b\r\n" * 200_000 + b"\r\n", False),
+             (lambda: b"Content-Type: s\r\n" + b" \r\n" * 100_000, False),
              (lambda: (b"A" * 76 + b"\r\n") * 100_000, True)]
     for build, accepted in cases:
         raw = build()
         if accepted:
             assert _passes(raw)
         else:
-            assert "zu langen Kopfzeilenblock (> 64 KiB)" in _rejected(raw)
+            assert "zu langen Kopfzeilenblock (> 16 KiB)" in _rejected(raw)
         del raw
 
 
