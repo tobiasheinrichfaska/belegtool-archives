@@ -1235,19 +1235,38 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             budget.take_member()
             out.append(_not_importable("Weitere Textteile", reason="Limit überschritten"))
 
-        generated = set()  # generated attachment names of THIS mail ("Anhang.pdf", "Anhang 2.pdf", ...)
+        taken = set()                    # lower-cased names a generated entry must not take: generated ones + real part names
+        counters: Dict[str, int] = {}    # per extension: the last number tried ("Anhang.pdf" = 1, "Anhang 2.pdf" = 2, ...)
+        reserved = False
+
+        def _reserve_real_names() -> None:
+            """Once, on the first generated name: the file names of ALL parts of this mail are off limits (a generated
+            "Anhang.pdf" next to a real "anhang.PDF" would collide on Windows), whichever comes first in the walk."""
+            nonlocal reserved
+            reserved = True
+            try:
+                for p in msg.walk():
+                    real = _filename_of(p)
+                    if real:
+                        taken.add(real.lower())
+            except Exception:                          # absurd nesting: the names seen so far are still reserved
+                pass
 
         def _anhang(ext: str, described: Optional[str] = None) -> str:
-            if described and described not in generated:
-                generated.add(described)
+            """A collision-free name for a part without one; O(1) amortised (a counter per extension, never a rescan)."""
+            if not reserved:
+                _reserve_real_names()
+            if described and described.lower() not in taken:
+                taken.add(described.lower())
                 return described
-            n = 1
+            n = counters.get(ext, 0)
             while True:
-                name = "Anhang" + ("" if n == 1 else f" {n}") + ext
-                if name not in generated:
-                    generated.add(name)
-                    return name
                 n += 1
+                name = "Anhang" + ("" if n == 1 else f" {n}") + ext
+                if name.lower() not in taken:
+                    taken.add(name.lower())
+                    counters[ext] = n
+                    return name
 
         skip = set()  # ids of the parts of an attached message: they belong to ITS folder, not to this level
 
@@ -1317,6 +1336,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 maintype not in ("text", "image", "multipart", "message") or (maintype == "image" and "inline" not in disp and not cid))
             if explicit or loose:
                 content = part.get_payload(decode=True)
+                if not content and loose:
+                    return                                  # an empty/undecodable unnamed part leaves no entry (and uses up no name)
                 if not fname or "." not in fname:
                     ext = _CTYPE_EXT.get(ctype) or next((e for sig, e in _MAGIC_EXT if (content or b"").startswith(sig)), "")
                     if not fname:
