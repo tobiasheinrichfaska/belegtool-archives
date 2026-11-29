@@ -258,11 +258,12 @@ def _mixed(part: bytes) -> bytes:
             b"--B\r\nContent-Type: text/plain\r\n\r\nbody\r\n--B\r\n" + part + b"\r\n--B--\r\n")
 
 
-@pytest.mark.parametrize("ctype,ext", [("text/calendar", ".ics"), ("text/x-vcard", ".vcf")])
-def test_e4_nameless_calendar_vcard_not_dropped(ctype, ext):
+@pytest.mark.parametrize("ctype,ext,why", [("text/calendar", ".ics", "Kalendereintrag"),
+                                           ("text/x-vcard", ".vcf", "Kontakt (vCard)")])
+def test_e4_nameless_calendar_vcard_not_dropped(ctype, ext, why):
     raw = _mixed(b"Content-Type: " + ctype.encode() + b"\r\n\r\nBEGIN:X")
     names = _names(archives.extract_email_to_structure(raw))
-    assert any(n.startswith("Anhang" + ext) and "kein Dateiname" in n for n in names), names
+    assert any(n.startswith("Anhang" + ext) and why in n for n in names), names
 
 
 def test_e4_plain_next_to_html_still_dropped():

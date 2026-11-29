@@ -439,6 +439,14 @@ _MAX_PATH_DEPTH = 24
 _DRIVE_SEG = re.compile(r"^[A-Za-z]:$")
 
 
+def _is_os_metadata(name: str) -> bool:
+    """macOS archive noise: the __MACOSX resource-fork tree, AppleDouble '._*' sidecars, .DS_Store."""
+    parts = [p for p in re.split(r"[/\\]+", str(name)) if p]
+    if not parts:
+        return False
+    return "__MACOSX" in parts or parts[-1].startswith("._") or parts[-1] == ".DS_Store"
+
+
 def _split_member_path(name: str, max_parts: int = _MAX_PATH_DEPTH):
     """Split an archive member path into (folder_parts, basename). Honors both
     POSIX and Windows separators. ``"rechnungen/2024/beleg.pdf"`` →
@@ -590,7 +598,8 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         )
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
-            members = [info for info in zf.infolist() if not info.filename.endswith("/")]
+            members = [info for info in zf.infolist() if not info.filename.endswith("/")
+                       and not _is_os_metadata(info.filename)]
 
             # Per-container cheap pre-checks against ZIP-Bomben (declared sizes).
             if len(members) > budget.max_members:
@@ -844,7 +853,7 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     raise ValueError(
                         f"TAR-Archiv enthält zu viele Einträge (> {walk_limit})."
                     )
-                if m.isfile():
+                if m.isfile() and not _is_os_metadata(m.name):
                     file_members.append(m)
                     if len(file_members) > budget.max_members:
                         raise ValueError(
@@ -1210,8 +1219,11 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     # body (or any text leaf of a multipart/alternative) are renderings of it; the rest
                     # gets a stub.
                     budget.take_member()
+                    why_nameless = ("Kalendereintrag" if ctype == "text/calendar"
+                                    else "Kontakt (vCard)" if ctype in ("text/vcard", "text/x-vcard")
+                                    else "kein Dateiname")
                     result.append(_not_importable(
-                        _uniq("Anhang" + _ext_for_ctype(ctype)), reason="kein Dateiname"))
+                        _uniq("Anhang" + _ext_for_ctype(ctype)), reason=why_nameless))
         except _NotAMail as e:
             raise ValueError("Ungültige MSG-Datei") from e
         except RecursionError:

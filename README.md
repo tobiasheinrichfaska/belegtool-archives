@@ -67,6 +67,16 @@ unwrapped from an encapsulated RTF (`\fromhtml1`, simplified de-encapsulation, n
 degraded them), an attachment without data no longer fails the whole mail, unreadable RTF/strings degrade instead of raising.
 **Tested with synthetic files only (`tests/msg_fixture.py`) - never with real Outlook mails.**
 
+## Behaviour notes / Migration
+
+- Leaf names produced from mail subjects and attachments are sanitized single leaf names: `:`, `/` and `\` become `_` (e.g. a subject
+  time `09:15:00` appears as `09_15_00`). This changes the names of mail bodies compared with releases before the audit rounds - hosts
+  that match imported items by name must account for it. Duplicate names get ` (2)` suffixes, compared case-insensitively.
+- AppleDouble sidecars (`._*`), the `__MACOSX/` tree and `.DS_Store` are skipped in ZIP/TAR archives (also nested); they do not count
+  towards the member limit. Other dotfiles are kept.
+- ANSI `.msg` strings default to Windows-1252 (deliberate deviation from extract-msg).
+- Limits: input cap 2x the decoded cap, work cap 4x, 500 members, 10 nesting levels.
+
 ## License
 
 AGPL-3.0-or-later, see [LICENSE](LICENSE) and [COPYING](COPYING) (full AGPL text) - the same as the main project. As in the main project
