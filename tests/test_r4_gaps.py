@@ -129,10 +129,12 @@ def test_inline_text_body_is_the_body_not_an_attachment():
     archives.extract_email_to_structure(data, convert_member=conv)
     assert any(b"HALLO-BODY" in c for c in got.values())
 
-def test_inline_part_with_a_filename_is_not_imported_but_attachment_is():
-    # r9 (R9-3): this pin holds for TEXT parts only; an inline non-text part with a filename IS an attachment (tests/test_r9_findings.py)
+def test_inline_part_with_a_filename_is_an_attachment_like_an_explicit_one():
+    # DELIBERATELY CHANGED in round 10 (R10-2b): this used to pin that an inline TEXT part with a filename is dropped ("a
+    # signature"). Real signatures are application/pgp-signature / pkcs7-signature (those are listed); a text part with a file
+    # name (csv, XRechnung xml, ics, txt, html) is the sender's file and must not vanish silently.
     names = attachment_names(mail(b'Content-Type: text/plain; name="sig.txt"\r\nContent-Disposition: inline; filename="sig.txt"', b"x"))
-    assert "sig.txt" not in names
+    assert "sig.txt" in names
     names = attachment_names(mail(b'Content-Type: text/plain; name="sig.txt"\r\nContent-Disposition: attachment; filename="sig.txt"', b"x"))
     assert "sig.txt" in names
 

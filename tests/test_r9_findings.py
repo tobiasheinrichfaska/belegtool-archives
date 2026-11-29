@@ -32,10 +32,10 @@ def test_inline_pdf_with_a_filename_is_imported():
         got.append(n); return io.BytesIO(b"%PDF-1")
     archives.extract_email_to_structure(raw, convert_member=conv)
     assert "Rechnung.pdf" in got, got
-    # an inline TEXT part with a filename (a signature) stays out, as before
+    # DELIBERATELY CHANGED in round 10 (R10-2b): an inline TEXT part with a filename is the sender's file, no longer dropped
     raw2 = raw.replace(b"application/pdf", b"text/plain").replace(b"Rechnung.pdf", b"sig.txt")
     got.clear(); archives.extract_email_to_structure(raw2, convert_member=conv)
-    assert "sig.txt" not in got, got
+    assert "sig.txt" in got, got
 
 
 def _inline_names(ctype, fname="x.bin", extra=b"", body_b64=b"QUJD"):
@@ -61,10 +61,11 @@ def test_inline_octet_stream_and_other_binary_types_with_a_filename_are_attachme
         got, _ = _inline_names(ctype, name)
         assert name in got, (ctype, got)
 
-def test_inline_text_calendar_and_text_signatures_stay_out():
+def test_inline_text_calendar_and_text_files_with_a_filename_are_attachments():
+    # DELIBERATELY CHANGED in round 10 (R10-2b): these used to be dropped ("signatures"); a named text file is payload
     for ctype, name in ((b"text/calendar", "invite.ics"), (b"text/plain", "sig.txt"), (b"text/html", "x.html")):
         got, _ = _inline_names(ctype, name)
-        assert name not in got, (ctype, got)
+        assert name in got, (ctype, got)
 
 def test_inline_image_with_content_id_is_imported_exactly_once():
     got, res = _inline_names(b"image/png", "logo.png", extra=b"Content-ID: <logo@x>\r\n", body_b64=b"iVBORw0KGgo=")

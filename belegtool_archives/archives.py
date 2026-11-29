@@ -957,6 +957,64 @@ def _description_name(part) -> Optional[str]:
     return text if _DESCRIPTION_NAME.fullmatch(text) else None
 
 
+_BODY_TYPES = ("text/html", "text/plain", "text/rtf")      # body preference (html first, like get_body below)
+_MAX_TEXT_SCAN = 5000                                       # parts looked at / nesting depth when searching text parts
+_MAX_TEXT_DEPTH = 40
+
+
+def _text_leaves(part, out=None, depth=0):
+    """Unnamed, non-attachment ``text/html|plain|rtf`` leaves of a multipart tree (message/* parts are their own folder)."""
+    out = [] if out is None else out
+    if depth > _MAX_TEXT_DEPTH or len(out) > _MAX_TEXT_SCAN:
+        return out
+    if part.get_content_maintype() == "multipart":
+        subs = part.get_payload()
+        for sub in subs if isinstance(subs, list) else ():
+            _text_leaves(sub, out, depth + 1)
+    elif (part.get_content_type() in _BODY_TYPES and part.get_content_disposition() != "attachment"
+          and not _filename_of(part)):
+        out.append(part)
+    return out
+
+
+def _unnamed_body(msg):
+    """R10-2c: the preferred text part that is not a named file (an inline ``r.html`` must not win over the plain body)."""
+    leaves = _text_leaves(msg)
+    for ctype in _BODY_TYPES:
+        for leaf in leaves:
+            if leaf.get_content_type() == ctype:
+                return leaf
+    return None
+
+
+def _extra_text_parts(part, body_part, depth=0):
+    """R10-2a: unnamed text parts that are NOT the body and NOT an alternative of it (Apple Mail: text / inline PDF / text;
+    a second ``multipart/alternative`` group contributes its preferred text). Machine text (calendar, headers ...) stays out."""
+    if depth > _MAX_TEXT_DEPTH:
+        return []
+    if part.get_content_maintype() != "multipart":
+        return [part] if part is not body_part and _text_leaves(part) else []
+    subs = part.get_payload()
+    if not isinstance(subs, list):
+        return []
+    if part.get_content_subtype() == "alternative":
+        leaves = _text_leaves(part)
+        if not leaves or any(leaf is body_part for leaf in leaves) or _contains(part, body_part):
+            return []
+        return [_unnamed_body(part)]
+    found = []
+    for sub in subs:
+        found.extend(_extra_text_parts(sub, body_part, depth + 1))
+    return found
+
+
+def _contains(part, target, depth=0):
+    if part is target:
+        return True
+    subs = part.get_payload() if part.get_content_maintype() == "multipart" else None
+    return depth <= _MAX_TEXT_DEPTH and isinstance(subs, list) and any(_contains(s, target, depth + 1) for s in subs)
+
+
 # A mail starts with a header field ("Name:" — RFC 5322 field-name characters, any case) or an mbox "From " line.
 _HEADER_LIKE = re.compile(rb"\A(?:\xef\xbb\xbf)?\s*(?:[!-9;-~]+:|From )")
 
@@ -1111,25 +1169,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             date = None
         base_name = _build_base_name(subject, date)
 
-        # Body extrahieren
-        try:
-            body_part = msg.get_body(preferencelist=("html", "plain", "rtf"))
-        except Exception:
-            body_part = None
-        if not body_part:
-            logger.warning("Kein Body gefunden")
-        content_type = body_part.get_content_type() if body_part else "text/plain"
-        extension = {
-            "text/html": ".html",
-            "text/plain": ".txt",
-            "text/rtf": ".rtf"
-        }.get(content_type, ".txt")
-        file_name = f"{base_name}{extension}"
-        try:
-            body_content = _text_of(body_part) if body_part else ""
-        except Exception as e:
-            out.append(_not_importable(file_name, reason=_fail_reason(e)))
-        else:
+        def _add_text_entry(body_content: str, file_name: str) -> None:
             # Nur Struktur protokollieren, nie den Mail-Inhalt (PII).
             logger.debug("Body-Länge: %d Zeichen", len(body_content))
             # Bomb budget (shared): the body counts as a member + against the byte cap
@@ -1145,6 +1185,34 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     out.append(_convert_mail_body(body_content, file_name))
                 else:
                     out.append(_not_importable(file_name, reason="zu groß"))
+
+        # Body extrahieren
+        try:
+            body_part = msg.get_body(preferencelist=("html", "plain", "rtf"))
+        except Exception:
+            body_part = None
+        try:
+            if body_part is not None and _filename_of(body_part):
+                body_part = _unnamed_body(msg) or body_part    # R10-2c: an inline file named r.html is not "the body"
+            extra_parts = [p for p in _extra_text_parts(msg, body_part) if p is not None and _text_of(p).strip()]
+        except Exception:
+            extra_parts = []
+        extra_no = {id(p): i + 2 for i, p in enumerate(extra_parts[:50])}
+        if not body_part:
+            logger.warning("Kein Body gefunden")
+        content_type = body_part.get_content_type() if body_part else "text/plain"
+        extension = {
+            "text/html": ".html",
+            "text/plain": ".txt",
+            "text/rtf": ".rtf"
+        }.get(content_type, ".txt")
+        file_name = f"{base_name}{extension}"
+        try:
+            body_content = _text_of(body_part) if body_part else ""
+        except Exception as e:
+            out.append(_not_importable(file_name, reason=_fail_reason(e)))
+        else:
+            _add_text_entry(body_content, file_name)
 
         generated = set()  # generated attachment names of THIS mail ("Anhang.pdf", "Anhang 2.pdf", ...)
 
@@ -1217,7 +1285,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             # An inline part with a filename is an attachment unless it is text (a signature), an image (handled
             # below, embedded images keep their own branch) or a multipart container: Apple Mail and several
             # mobile clients send PDFs as "Content-Disposition: inline; filename=Rechnung.pdf" (R9-3).
-            explicit = "attachment" in disp or bool(fname and ("inline" not in disp or maintype not in ("text", "image", "multipart")))
+            explicit = "attachment" in disp or bool(fname and ("inline" not in disp or maintype not in ("image", "multipart")))
             ctype = part.get_content_type()
             cid = (_raw_header(part, "content-id") or "").strip("<>")
             # R10-1: a binary leaf with neither a filename nor a disposition (python MIMEApplication without add_header,
@@ -1270,6 +1338,11 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     out.append(_not_importable("Weitere Teile", reason="Limit überschritten"))
                     break
                 try:
+                    if id(part) in extra_no:                # R10-2a: a further text part becomes "<name> (Teil n)"
+                        ctype = part.get_content_type()
+                        _add_text_entry(_text_of(part), f"{base_name} (Teil {extra_no[id(part)]})"
+                                        + {"text/html": ".html", "text/rtf": ".rtf"}.get(ctype, ".txt"))
+                        continue
                     _one_part(part)
                 except Exception as e:
                     logger.warning("Mail-Teil nicht importierbar: %s", e)

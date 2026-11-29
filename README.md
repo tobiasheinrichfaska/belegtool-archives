@@ -15,10 +15,23 @@ host application. Origin: split out with its full history from DigitalerUnterlag
   inflated bounded by the remaining budget; member paths become folder nodes (path traversal and drive letters
   stripped, total folder depth capped).
 - Mail: body + attachments (EML via the standard library; MSG via the own reader `msg_reader.py` on `olefile` + `compressed-rtf`, extra `msg`). An Outlook message attached to a `.msg` is recursed like any nested container.
-- Inline parts (`.eml`): a part with `Content-Disposition: inline` and a filename is an **attachment** unless it is `text/*` (a signature or a
-  text body), `image/*` (embedded images keep their own handling: imported once, named by filename or Content-ID) or `multipart/*`.
-  Apple Mail and several mobile clients send PDFs as `inline; filename=Rechnung.pdf`; those are imported, not dropped.
-  An inline part without a filename is not an attachment. A part with `Content-Disposition: attachment` is always one.
+- Mail parts (`.eml`), nothing is dropped silently (decision of audit round 10):
+  - A part with `Content-Disposition: attachment`, or with a filename in any text/binary type (also `inline; filename=...`: Apple Mail and
+    mobile clients send PDFs and CSV/XML/ICS files like that), is an **attachment**. A named inline text file is therefore an attachment,
+    never "the body". Exceptions by design: `image/*` inline keeps its own handling (imported once, named by filename or Content-ID),
+    `multipart/*` is a container.
+  - A binary leaf (`application/*`, `audio/*`, `video/*`, other) **without a filename and without a disposition** (a python `MIMEApplication`
+    without `add_header`, a PDF inline in `multipart/related` with only a Content-ID, a single-part PDF mail) is an attachment named
+    `Anhang.<ext>` (extension from the content type, else from the first bytes; `Anhang 2.pdf`, ... for further ones; a `Content-Description`
+    that looks like a file name is used instead). A bare image (not inline, no Content-ID, no name) is treated the same.
+    Stay out: the control parts of S/MIME and PGP/MIME (`pkcs7-signature`, `pgp-signature`, `pgp-encrypted`; a *named* one such as
+    `smime.p7s` is still listed), empty unnamed parts, `multipart/alternative` alternatives, DSN/MDN machinery (`message/delivery-status`, ...).
+  - Text: the body is the preferred *unnamed* text part (html, then plain). **Further** unnamed `text/plain|html|rtf` parts that are not an
+    alternative of the body (Apple Mail's text / inline PDF / text; the preferred part of a second `multipart/alternative` group; a list
+    footer) become extra entries `<body name> (Teil 2).txt`, `(Teil 3)`, ... Blank text and machine text (`text/calendar`,
+    `text/rfc822-headers`, ... without a filename) stay out.
+  - A named attachment whose non-empty payload does not decode (invalid base64) leaves a `... – nicht importierbar (Inhalt nicht dekodierbar)`
+    entry; a truly empty one stays silent.
 
 ## Converting members
 

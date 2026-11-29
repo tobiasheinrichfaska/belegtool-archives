@@ -119,3 +119,69 @@ def test_a_truly_empty_named_attachment_stays_silent():
     # deliberate (pinned since round 4): zero bytes sent is not a decoding failure
     raw = mp(b"mixed", [BODY, part(b'application/pdf; name="e.pdf"', b'Content-Disposition: attachment; filename=e.pdf', b"", b"base64")])
     assert attachments(raw) == []
+
+
+# ---------------------------------------------------------------- R10-2 (text never lost silently)
+def run(raw):
+    """[(name, text-or-bytes handed to the converter)] for one mail."""
+    seen = []
+
+    def conv(content, name):
+        seen.append((name, content))
+        return io.BytesIO(b"%PDF-1")
+    archives.extract_email_to_structure(raw, convert_member=conv)
+    return seen
+
+
+def texts(raw):
+    return {n: c.decode("utf-8", "replace") for n, c in run(raw)}
+
+
+def test_apple_mail_text_inline_pdf_text_keeps_the_trailing_text():
+    raw = mp(b"mixed", [part(b"text/plain", b"", b"BEFORE"),
+                        pdfp(b'application/pdf; name="r.pdf"', b"Content-Disposition: inline; filename=r.pdf"),
+                        part(b"text/plain", b"", b"AFTER-TEXT betrag 99")])
+    got = texts(raw)
+    assert "r.pdf" in got
+    assert any("BEFORE" in v and not v.startswith("%PDF") for v in got.values())
+    extra = [n for n, v in got.items() if "AFTER-TEXT betrag 99" in v]
+    assert extra and "(Teil 2)" in extra[0] and extra[0].endswith(".txt"), got
+
+
+def test_a_second_alternative_group_contributes_its_preferred_text_once():
+    alt1 = b"Content-Type: multipart/alternative; boundary=A1\r\n\r\n" + b"--A1\r\n" + part(b"text/plain", b"", b"P1") + b"--A1\r\n" + part(b"text/html", b"", b"<p>H1</p>") + b"--A1--\r\n"
+    alt2 = b"Content-Type: multipart/alternative; boundary=A2\r\n\r\n" + b"--A2\r\n" + part(b"text/plain", b"", b"P2") + b"--A2\r\n" + part(b"text/html", b"", b"<p>H2</p>") + b"--A2--\r\n"
+    raw = mp(b"mixed", [alt1, pdfp(b'application/pdf; name="r.pdf"', b"Content-Disposition: attachment; filename=r.pdf"), alt2])
+    got = texts(raw)
+    assert sorted(v for n, v in got.items() if "<p>" in v) == ["<p>H1</p>", "<p>H2</p>"], got
+    assert not any(v in ("P1", "P2") for v in got.values()), got                 # the plain alternatives add nothing
+
+
+def test_alternatives_of_the_body_and_blank_or_machine_text_add_no_extra_entry():
+    alt = mp(b"alternative", [part(b"text/plain", b"", b"p"), part(b"text/html", b"", b"<p>h</p>"), part(b"text/calendar", b"", b"BEGIN:VCALENDAR")])
+    assert len(run(alt)) == 1
+    raw = mp(b"mixed", [BODY, part(b"text/plain", b"", b"   \r\n"), part(b"text/calendar", b"", b"BEGIN:VCALENDAR"),
+                        part(b"text/rfc822-headers", b"", b"Subject: x")])
+    assert len(run(raw)) == 1
+
+
+@pytest.mark.parametrize("ctype,fname", [(b"text/csv", "a.csv"), (b"text/xml", "x.xml"), (b"text/calendar", "invite.ics"),
+                                         (b"text/plain", "n.txt"), (b"text/html", "r.html")])
+def test_inline_text_with_a_filename_is_an_attachment(ctype, fname):
+    raw = mp(b"mixed", [BODY, part(ctype + b'; name="' + fname.encode() + b'"', b"Content-Disposition: inline; filename=" + fname.encode(), b"a,b")])
+    assert fname in [n for n, _ in run(raw)], run(raw)
+
+
+def test_an_inline_html_file_does_not_become_the_body():
+    raw = mp(b"mixed", [part(b"text/plain", b"", b"Short body"),
+                        part(b'text/html; name="r.html"', b"Content-Disposition: inline; filename=r.html", b"<b>invoice</b>")])
+    got = run(raw)
+    body = [(n, c) for n, c in got if n.startswith("Test Mon")]
+    assert body and body[0][0].endswith(".txt") and b"Short body" in body[0][1], got
+    assert "r.html" in [n for n, _ in got]
+    assert len(got) == 2, got                                                  # no duplicate of the html file
+
+
+def test_a_named_text_part_alone_is_imported_once():
+    raw = H + b'Content-Type: text/html; name="r.html"\r\nContent-Disposition: inline; filename=r.html\r\n\r\n<b>x</b>\r\n'
+    assert len(run(raw)) == 1
