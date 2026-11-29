@@ -23,11 +23,13 @@ host application. Origin: split out with its full history from DigitalerUnterlag
   - A binary leaf (`application/*`, `audio/*`, `video/*`, other) **without a filename and without a disposition** (a python `MIMEApplication`
     without `add_header`, a PDF inline in `multipart/related` with only a Content-ID, a single-part PDF mail) is an attachment named
     `Anhang.<ext>` (extension from the content type, else from the first bytes; `Anhang 2.pdf`, ... for further ones, numbered per extension;
-    a `Content-Description` that looks like a file name is used instead). A generated name never equals the name of a real attachment of the
-    same mail (compared case-insensitively, whichever comes first). A bare image (not inline, no Content-ID, no name) is treated the same, and so
+    a `Content-Description` that looks like a file name is used instead). A generated name (`Anhang…`, `Bild_<cid>…`, `<body name> (Teil n)…`) never equals
+    another entry name of the same mail - neither the body entry nor a real attachment, whichever comes first, compared case-insensitively; a real
+    name without an extension counts with the extension it receives. Names of REAL parts are kept as they are (not sanitised, not numbered): two
+    real attachments with the same name, or one named like the body entry, stay as they are. A bare image (not inline, no Content-ID, no name) is treated the same, and so
     is unnamed data text (`text/csv`, `text/xml`, `text/markdown`, `text/vcard`, `text/x-vcard`, `text/tab-separated-values`: `Anhang.csv`, ...).
     An unnamed `message/partial` or `message/external-body` is listed as „nicht importierbar (Nachrichtenteil nicht unterstützt)“.
-    An inline image with a Content-ID but no filename is `Bild_<cid>.<ext>`, the extension taken from the image bytes (else the content type).
+    An inline image with a Content-ID but no filename is `Bild_<cid>.<ext>`, the extension taken from the image bytes (else the content type); `Bild_<cid> 2.<ext>`, ... when the same Content-ID (or none: `Bild_inline`) repeats.
     Stay out: the control parts of S/MIME and PGP/MIME (`pkcs7-signature`, `pgp-signature`, `pgp-encrypted`; a *named* one such as
     `smime.p7s` is still listed), empty unnamed parts, `multipart/alternative` alternatives, DSN/MDN machinery (`message/delivery-status`, ...).
   - Text: the body is the preferred *unnamed* text part (html, then plain). **Further** unnamed `text/plain|html|rtf` parts that are not an

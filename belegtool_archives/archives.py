@@ -1245,6 +1245,64 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             "text/rtf": ".rtf"
         }.get(content_type, ".txt")
         file_name = f"{base_name}{extension}"
+        # R12-1: ONE registry of the final entry names of this folder (lower-cased keys, so "Anhang.pdf" and "anhang.PDF"
+        # count as equal). The body's own name and every real part name (in the FINAL form it gets, extension included)
+        # are claimed before the first generated name is chosen; a generated name (Anhang…, Bild_…, "(Teil n)") is
+        # allocated at the moment its part is processed, from a counter per stem+extension (O(1) amortised, no rescan).
+        # Real names are never changed: two REAL parts with the same name stay two entries (the README says so).
+        taken = {file_name.lower()}
+        counters: Dict[str, int] = {}    # per stem+extension: the last number tried ("Anhang.pdf" = 1, "Anhang 2.pdf" = 2, ...)
+        reserved = False
+
+        def _reserve_real_names() -> None:
+            """Once, on the first generated name: the names of ALL parts of this mail are off limits, whichever comes first
+            in the walk. A real name without an extension receives one later (``_one_part``), so its FINAL form is
+            claimed too, resolved exactly like there (content type, else the first bytes)."""
+            nonlocal reserved
+            reserved = True
+            try:
+                for p in msg.walk():
+                    real = _filename_of(p)
+                    if not real:
+                        continue
+                    taken.add(real.lower())
+                    ct = p.get_content_type()
+                    if ct in ("message/rfc822", "message/global"):
+                        taken.add((real + ".eml").lower())
+                    if "." not in real:
+                        ext = _CTYPE_EXT.get(ct)
+                        if ext is None:
+                            try:
+                                head = (p.get_payload(decode=True) or b"")[:8]
+                            except Exception:
+                                head = b""
+                            ext = next((e for sig, e in _MAGIC_EXT if head.startswith(sig)), "")
+                        taken.add((real + ext).lower())
+            except Exception:                          # absurd nesting: the names seen so far are still reserved
+                pass
+
+        def _fresh(stem: str, ext: str) -> str:
+            """The first free ``stem + ext``, ``stem 2 + ext``, ... of this folder; the name is claimed."""
+            if not reserved:
+                _reserve_real_names()
+            key = (stem + ext).lower()
+            n = counters.get(key, 0)
+            while True:
+                n += 1
+                name = stem + ("" if n == 1 else f" {n}") + ext
+                if name.lower() not in taken:
+                    taken.add(name.lower())
+                    counters[key] = n
+                    return name
+
+        def _anhang(ext: str, described: Optional[str] = None) -> str:
+            """A collision-free name for a part without one (a name from its Content-Description wins when it is free)."""
+            if not reserved:
+                _reserve_real_names()
+            if described and described.lower() not in taken:
+                taken.add(described.lower())
+                return described
+            return _fresh("Anhang", ext)
         try:
             body_content = _text_of(body_part) if body_part else ""
         except Exception as e:
@@ -1259,38 +1317,6 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             budget.take_member()
             out.append(_not_importable("Tief verschachtelte Textteile", reason="zu tief verschachtelt"))
 
-        taken = set()                    # lower-cased names a generated entry must not take: generated ones + real part names
-        counters: Dict[str, int] = {}    # per extension: the last number tried ("Anhang.pdf" = 1, "Anhang 2.pdf" = 2, ...)
-        reserved = False
-
-        def _reserve_real_names() -> None:
-            """Once, on the first generated name: the file names of ALL parts of this mail are off limits (a generated
-            "Anhang.pdf" next to a real "anhang.PDF" would collide on Windows), whichever comes first in the walk."""
-            nonlocal reserved
-            reserved = True
-            try:
-                for p in msg.walk():
-                    real = _filename_of(p)
-                    if real:
-                        taken.add(real.lower())
-            except Exception:                          # absurd nesting: the names seen so far are still reserved
-                pass
-
-        def _anhang(ext: str, described: Optional[str] = None) -> str:
-            """A collision-free name for a part without one; O(1) amortised (a counter per extension, never a rescan)."""
-            if not reserved:
-                _reserve_real_names()
-            if described and described.lower() not in taken:
-                taken.add(described.lower())
-                return described
-            n = counters.get(ext, 0)
-            while True:
-                n += 1
-                name = "Anhang" + ("" if n == 1 else f" {n}") + ext
-                if name.lower() not in taken:
-                    taken.add(name.lower())
-                    counters[ext] = n
-                    return name
 
         skip = set()  # ids of the parts of an attached message: they belong to ITS folder, not to this level
 
@@ -1386,7 +1412,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     if content:
                         if not fname:                  # R11-3: the extension follows the CONTENT (the host checks the bytes)
                             sniffed = next((e for sig, e in _MAGIC_EXT if content.startswith(sig)), None)
-                            fname = f"Bild_{cid or 'inline'}{sniffed or _CTYPE_EXT.get(ctype) or '.png'}"
+                            fname = _fresh(f"Bild_{cid or 'inline'}", sniffed or _CTYPE_EXT.get(ctype) or ".png")
                         _add_bytes(content, fname)
 
         # Anhänge + eingebettete Bilder — walk() durchläuft auch verschachtelte MIME-Strukturen
@@ -1409,8 +1435,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 try:
                     if id(part) in extra_no:                # R10-2a: a further text part becomes "<name> (Teil n)"
                         ctype = part.get_content_type()
-                        _add_text_entry(_text_of(part), f"{base_name} (Teil {extra_no[id(part)]})"
-                                        + {"text/html": ".html", "text/rtf": ".rtf"}.get(ctype, ".txt"))
+                        _add_text_entry(_text_of(part), _fresh(f"{base_name} (Teil {extra_no[id(part)]})",
+                                                               {"text/html": ".html", "text/rtf": ".rtf"}.get(ctype, ".txt")))
                         continue
                     _one_part(part)
                 except Exception as e:
