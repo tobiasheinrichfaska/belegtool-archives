@@ -68,3 +68,19 @@ def test_huge_uc_is_clamped_and_does_not_blank_more_than_uc_32():
 def test_uc_zero_keeps_following_text():
     data = rtf(B + b"fromtext ", B + b"uc0 " + B + b"u233 Hello world")
     assert deencapsulate(data) == ("text", "éHello world")
+
+
+def test_surrogate_pair_with_fallback_chars_between_halves_text():
+    # Word's standard form: \uc1 fallback "?" after each half must not split the pair.
+    data = b"{\\rtf1\\ansicpg1252\\fromtext \\u-10179?\\u-8704?}"
+    assert deencapsulate(data) == ("text", "\U0001F600")
+
+
+def test_surrogate_pair_with_fallback_chars_between_halves_html():
+    data = b"{\\rtf1\\ansicpg1252\\fromhtml1 \\u-10179?\\u-8704?}"
+    assert deencapsulate(data) == ("html", b"&#128512;")
+
+
+def test_lone_high_surrogate_is_emitted_before_following_hex_byte():
+    data = b"{\\rtf1\\ansicpg1252\\fromtext\\uc0\\u-10179\\'e4x}"
+    assert deencapsulate(data) == ("text", "�äx")

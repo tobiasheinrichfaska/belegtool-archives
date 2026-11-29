@@ -159,12 +159,15 @@ class MsgAttachment:
         self._owner = owner
         self._path = owner._prefix + [storage]
         ole = owner._ole
-        props = _parse_props(owner._stream_path(self._path + ["__properties_version1.0"], cap=1 << 20), 8)
+        try:
+            props = _parse_props(owner._stream_path(self._path + ["__properties_version1.0"], cap=1 << 20), 8)
+        except MsgError:                              # truncated or oversized: props unknown, the data stream decides
+            props = {}
         self._method = (_int32(props, 0x3705) or 0) & 7
-        self.long_name = owner._string("3707", self._path)
-        self.short_name = owner._string("3704", self._path)
-        self.display_name = owner._string("3001", self._path)
-        self.content_id = owner._string("3712", self._path)
+        self.long_name = owner._meta_string("3707", self._path)
+        self.short_name = owner._meta_string("3704", self._path)
+        self.display_name = owner._meta_string("3001", self._path)
+        self.content_id = owner._meta_string("3712", self._path)
         data_path = self._path + ["__substg1.0_37010102"]
         emb_path = self._path + ["__substg1.0_3701000D"]
         self.kind, self.reason, self.size = "unsupported", "", 0
@@ -273,10 +276,18 @@ class MsgMessage:
                 return raw.decode(enc, "replace")
         return None
 
+    def _meta_string(self, tag: str, path: Optional[List[str]] = None) -> Optional[str]:
+        """A name-like string (subject, attachment names): ``None`` instead of :class:`MsgTooLarge`, so an
+        oversized name cannot make the whole message unreadable. Bodies keep using ``_string`` and its errors."""
+        try:
+            return self._string(tag, path)
+        except MsgTooLarge:
+            return None
+
     # -- content ------------------------------------------------------------------------------------------------------
     @property
     def subject(self) -> Optional[str]:
-        return self._string("0037")
+        return self._meta_string("0037")
 
     @property
     def date(self) -> Optional[_dt.datetime]:

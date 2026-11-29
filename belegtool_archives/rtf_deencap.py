@@ -114,7 +114,9 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
         kind_ = "word" if m.group("word") is not None else m.lastgroup   # lastgroup would say "param"
         if kind_ != "hex":
             flush_bytes()
-            if not (kind_ == "word" and m.group("word") == b"u"):
+            # A \uc fallback token (text consumed by skip_after_u) belongs to the pending \u: keep the high surrogate.
+            fallback_text = kind_ == "text" and skip_after_u > 0
+            if not (kind_ == "word" and m.group("word") == b"u") and not fallback_text:
                 flush_hi()
         if kind_ == "open":
             if len(stack) >= _MAX_DEPTH:
@@ -166,6 +168,7 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
             if skip_after_u:
                 skip_after_u -= 1
             elif not st.skip and (not html or st.tag or not st.htmlrtf):
+                flush_hi()          # a pending high surrogate precedes the bytes that follow it
                 pending.append(int(m.group("hex"), 16))
         elif kind_ == "sym":
             sym = m.group("sym")
@@ -179,6 +182,8 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
                 take = min(skip_after_u, len(text))
                 skip_after_u -= take
                 text = text[take:]
+            if text:
+                flush_hi()          # real text after a \u: the lone high surrogate comes first
             if text and not st.skip and (not html or st.tag or not st.htmlrtf):
                 emit_bytes(text)
     flush_bytes()

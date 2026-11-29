@@ -139,3 +139,53 @@ def test_valid_rtf_is_decoded_exactly_like_the_library(seed):
         assert msg_reader._lzfu_decompress(packed, cap=10**9) == compressed_rtf.decompress(packed) == body
         stored = lzfu_uncompressed(body)
         assert msg_reader._lzfu_decompress(stored, cap=10**9) == body
+
+
+# --- G: a broken attachment property stream must not sink the attachment's data ----------------------------------------
+
+def test_attachment_with_a_truncated_props_stream_keeps_its_intact_data_stream():
+    payload = bytes(range(256)) * 20                                # 5120 bytes: a FAT (not mini) stream
+    tree = message_tree("R", "Text", [("big.bin", payload)])
+    props = b"\0" * 8 + b"".join(struct.pack("<IIQ", 0x37050003, 6, 1) for _ in range(300))   # 4808 bytes
+    tree[ATT0]["__properties_version1.0"] = props
+    raw = bytearray(cfb(tree))
+    ole = olefile.OleFileIO(bytes(raw))
+    start = ole.direntries[ole._find([ATT0, "__properties_version1.0"])].isectStart
+    ole.close()
+    fat_start = struct.unpack_from("<I", raw, 76)[0]
+    struct.pack_into("<I", raw, 512 * (fat_start + 1) + 4 * start, 0xFFFFFFFE)  # chain ends after the first sector
+    data = bytes(raw)
+    att = next(msg_reader.open_msg(data).attachments())
+    assert att.kind == "data" and att.size == len(payload)           # not "Anhang nicht lesbar"
+    assert att.long_name == "big.bin" and att.read() == payload
+    shape, handed = run(data)
+    assert shape[1][0] == "big.bin" and "nicht importierbar" not in shape[1][0]
+    assert ("big.bin", payload) in handed
+
+
+# --- H: a name-like string above the size cap is None, not a failed message -------------------------------------------
+
+def test_subject_above_the_cap_is_none_and_the_message_still_imports(monkeypatch):
+    monkeypatch.setattr(msg_reader, "MAX_BODY_BYTES", 1000)
+    data = cfb(message_tree("S" * 600, "Text"))                      # 1200 bytes of UTF-16 > cap
+    message = msg_reader.open_msg(data)
+    assert message.subject is None
+    assert message.text_body == "Text"
+    shape, _ = run(data)
+    assert shape[0] == ("E-Mail.html", False)
+
+
+def test_long_attachment_name_above_the_cap_is_none_and_the_data_is_kept(monkeypatch):
+    monkeypatch.setattr(msg_reader, "MAX_BODY_BYTES", 1000)
+    payload = b"hello attachment"
+    data = cfb(message_tree("R", "Text", [{"name": "n" * 600 + ".bin", "short": "short.bin", "data": payload}]))
+    att = next(msg_reader.open_msg(data).attachments())
+    assert att.long_name is None and att.short_name == "short.bin"
+    assert att.kind == "data" and att.read() == payload
+
+
+def test_html_body_above_the_cap_still_raises_too_large(monkeypatch):
+    monkeypatch.setattr(msg_reader, "MAX_BODY_BYTES", 1000)
+    message = msg_reader.open_msg(cfb(message_tree("R", "Text", html=b"x" * 2000)))
+    with pytest.raises(msg_reader.MsgTooLarge):
+        message.html_body
