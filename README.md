@@ -32,6 +32,17 @@ tree = extract_zip_to_structure(data, convert_member=convert_member)
 Without `convert_member` only `.pdf` members pass through; every other member degrades to a folder node
 `"<name> – nicht importierbar (<reason>)"`.
 
+## Converter contract
+
+For hosts that inject `convert_member`:
+
+- **Signature:** `convert_member(content: bytes, name: str) -> bytes | io.BytesIO`. Called only for non-container members (`.zip`, `.tar`, `.tgz`, `.eml`, `.msg` are recursed instead). Raise to degrade a member to a "nicht importierbar" stub; the exception text becomes the stub's reason, so keep it free of internal detail. A result without a `%PDF` header is also turned into a stub.
+- **Input budget:** each member's decoded input bytes count against 500 MB (`limits.BOMB_CAP_BYTES`); total work across all nesting levels may reach 4x that (`archives._ARCHIVE_WORK_FACTOR`). This bounds what is read, not what the converter produces.
+- **Output is not counted** and stays in the result tree. Enforce your own limit inside `convert_member`; we suggest at most 50 MB per converted member and a total cap for the whole call.
+- **Untrusted input:** no external fetches, no macros or active content, and a time limit per conversion. The library enforces none of these.
+- **Top-level input:** capped at 2x the byte cap above (`archives._ARCHIVE_MAX_INPUT_BYTES_FACTOR`). A larger container is rejected with `ValueError('Container zu groß ...')` before it is parsed. The input is read fully into memory, so enforce your own upload limit before calling any `extract_*` function as well.
+- **Leaf names:** names from EML/MSG are sanitized to a single leaf name: no path separators or control characters, `:`, `/` and `\` become `_`, at most 150 characters. Leaf names from ZIP/TAR members may still be folder paths in the tree structure, but `.`, `..` and drive segments are dropped; beyond the folder depth cap the rest of the path stays in the leaf name. Hosts that write to disk must still join paths safely, i.e. resolve the target and check that it stays inside the destination folder.
+
 ## Install
 
 ```

@@ -101,6 +101,7 @@ def test_custom_attachment_storage_is_marked_not_importable():
 
 def test_an_oversized_attachment_is_refused_before_it_is_loaded(monkeypatch):
     monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 5000)
+    monkeypatch.setattr(archives, "_ARCHIVE_MAX_INPUT_BYTES_FACTOR", 10**6)  # these tests exercise the decoded-byte budget, not the input cap
 
     def boom(self, cap=None):
         raise AssertionError("stream was loaded although it exceeds the budget")

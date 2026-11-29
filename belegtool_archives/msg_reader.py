@@ -117,9 +117,12 @@ def _lzfu_decompress(data: bytes, cap: int) -> bytes:
     return bytes(out)
 
 
+_FALLBACK_CODEC = "cp1252"   # Outlook writes ANSI strings as Windows-1252 (0x80-0x9F are printable, not C1 controls)
+
+
 def _codec_for(codepage: int) -> str:
-    """Python codec name of a Windows code page id (fallback: latin-1, decoding never raises)."""
-    return codepages.codec_for(codepage)
+    """Python codec name of a Windows code page id; unknown ids fall back to cp1252 (decoding never raises)."""
+    return codepages.codec_for(codepage, fallback=_FALLBACK_CODEC)
 
 
 def _parse_props(stream: Optional[bytes], header: int) -> dict:
@@ -241,11 +244,14 @@ class MsgMessage:
 
     @property
     def _encoding(self) -> str:
-        """Code page of ANSI (…001E) strings: PidTagMessageCodepage, else the parent's, else ISO-8859-15."""
+        """Code page of ANSI (…001E) strings: PidTagMessageCodepage, else the parent's, else Windows-1252.
+
+        Deliberate deviation from extract-msg (which used ISO-8859-15): Outlook's ANSI strings are Windows-1252,
+        and ISO-8859-15 would turn the bytes 0x80-0x9F into C1 control characters instead of e.g. quotes or €."""
         cp = _int32(self._props, 0x3FFD)
         if cp:
             return _codec_for(cp)
-        return self._parent._encoding if self._parent is not None else "iso-8859-15"
+        return self._parent._encoding if self._parent is not None else _FALLBACK_CODEC
 
     def _string(self, tag: str, path: Optional[List[str]] = None) -> Optional[str]:
         base = (self._prefix if path is None else path) + ["__substg1.0_" + tag]

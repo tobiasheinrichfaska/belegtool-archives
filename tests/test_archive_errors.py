@@ -66,6 +66,7 @@ def test_email_oversized_attachment_refused_not_converted(monkeypatch):
     silently exceed the budget. Mirrors the zip/tar early-abort."""
     from email.message import EmailMessage
     monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 100)
+    monkeypatch.setattr(archives, "_ARCHIVE_MAX_INPUT_BYTES_FACTOR", 10**6)  # these tests exercise the decoded-byte budget, not the input cap
     m = EmailMessage()
     m["From"] = "a@b.de"
     m["Subject"] = "Test"

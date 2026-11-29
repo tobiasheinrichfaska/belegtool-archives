@@ -117,7 +117,7 @@ def test_split_member_path_drops_traversal_and_drive_segments():
     assert archives._split_member_path("d:\\share\\y.pdf") == (["share"], "y.pdf")
     # Only traversal segments → fall back to the bare basename, member still imports.
     assert archives._split_member_path("../../x.pdf") == ([], "x.pdf")
-    assert archives._split_member_path("..") == ([], "..")  # nothing usable → raw name
+    assert archives._split_member_path("..") == ([], "_")  # nothing usable → safe placeholder leaf
 
 
 def test_zip_traversal_member_imports_without_dotdot_folders():

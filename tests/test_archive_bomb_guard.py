@@ -84,6 +84,7 @@ def test_eml_caps_number_of_parts(monkeypatch):
 
 def test_eml_caps_total_decoded_bytes(monkeypatch):
     monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 10)  # tiny
+    monkeypatch.setattr(archives, "_ARCHIVE_MAX_INPUT_BYTES_FACTOR", 10**6)  # these tests exercise the decoded-byte budget, not the input cap
     from email.message import EmailMessage
     msg = EmailMessage()
     msg["Subject"] = "Big"

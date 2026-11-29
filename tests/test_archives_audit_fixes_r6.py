@@ -159,7 +159,7 @@ def test_e1_embedded_messages_same_display_name_deduped(monkeypatch):
     monkeypatch.setattr(archives.msg_reader, "open_msg", lambda data: Msg())
     out = archives.extract_email_to_structure(CFB)
     names = [n["name"] for n in out]
-    assert "Re: Termin.msg" in names and "Re: Termin (2).msg" in names, names
+    assert "Re_ Termin.msg" in names and "Re_ Termin (2).msg" in names, names
 
 
 # ---- E2 ----

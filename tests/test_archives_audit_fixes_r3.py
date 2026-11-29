@@ -100,6 +100,7 @@ def test_e2_msg_and_eml_nested_zip_behave_identically(monkeypatch):
     z = _zip()
     cap = len(z) + 150
     monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", cap)
+    monkeypatch.setattr(archives, "_ARCHIVE_MAX_INPUT_BYTES_FACTOR", 10**6)  # these tests exercise the decoded-byte budget, not the input cap
     m = EmailMessage()
     m["Subject"] = "x"
     m.set_content("body")

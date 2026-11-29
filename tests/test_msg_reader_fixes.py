@@ -266,3 +266,39 @@ def test_all_candidates_empty_gives_empty_string_and_absent_gives_none():
     tree["__substg1.0_0037001E"] = b""
     assert msg_reader.open_msg(cfb(tree)).subject == ""
     assert msg_reader.open_msg(cfb(message_tree(None, "Text"))).subject is None
+
+
+# --- ANSI default codepage: Windows-1252 when PidTagMessageCodepage (0x3FFD) is absent ------------------------------
+
+def _ansi_body_without_codepage(body: bytes) -> bytes:
+    tree = message_tree("S", "x", ansi=True, codepage="cp1252", extra_props=[])
+    tree["__properties_version1.0"] = tree["__properties_version1.0"][:32]   # drop the 0x3FFD entry
+    tree["__substg1.0_1000001E"] = body
+    return cfb(tree)
+
+
+@pytest.mark.parametrize("raw, text", [
+    (b"\x93Angebot\x94", "“Angebot”"),   # curly quotes, not C1 controls U+0093 / U+0094
+    (b"\x80", "€"),                           # euro sign
+])
+def test_ansi_without_codepage_property_decodes_as_windows_1252(raw, text):
+    message = msg_reader.open_msg(_ansi_body_without_codepage(raw))
+    assert message.text_body == text
+
+
+def test_undefined_cp1252_bytes_do_not_crash_and_become_replacement_characters():
+    message = msg_reader.open_msg(_ansi_body_without_codepage(b"a\x81\x8d\x8f\x90\x9db"))
+    assert message.text_body == "a�����b"
+
+
+def test_unmapped_codepage_id_falls_back_to_windows_1252():
+    from belegtool_archives import codepages
+    from msg_fixture import _props
+    assert msg_reader._codec_for(99999) == "cp1252"
+    assert msg_reader._codec_for(1252) == "cp1252"
+    assert codepages.codec_for(99999, fallback=msg_reader._FALLBACK_CODEC) == "cp1252"
+    # a PidTagMessageCodepage that Python knows no codec for: the ANSI body must decode as cp1252, not latin-1
+    tree = message_tree("S", "x", ansi=True, codepage="cp1252", extra_props=[])
+    tree["__properties_version1.0"] = tree["__properties_version1.0"][:32] + _props([(0x3FFD0003, 99999)], 0)
+    tree["__substg1.0_1000001E"] = b"\x93Angebot\x94"
+    assert msg_reader.open_msg(cfb(tree)).text_body == "\u201cAngebot\u201d"

@@ -84,7 +84,7 @@ def test_missing_subject_is_called_email():
 
 
 def test_subject_is_sanitised_for_a_file_name():
-    assert names(msg("AW: a/b", "x", sent=SENT)) == ["AW- a-b 2026-11-25.html"]
+    assert names(msg("AW: a/b", "x", sent=SENT)) == ["AW_ a_b 2026-11-25.html"]
 
 
 def test_no_body_at_all_is_not_importable():
@@ -176,9 +176,10 @@ def test_ansi_streams_use_the_message_codepage(codepage, subject, body, att, exp
     assert handed[0][1] == expected_html
 
 
-def test_ansi_streams_without_a_codepage_property_default_to_iso_8859_15():
-    # PidTagMessageCodepage 0x3FFD absent: the spec says MAY-be ISO-8859-1, extract-msg used ISO-8859-15.
-    tree = message_tree("Euro €", "€ und Käse", ansi=True, codepage="iso-8859-15", extra_props=[])
+def test_ansi_streams_without_a_codepage_property_default_to_windows_1252():
+    # PidTagMessageCodepage 0x3FFD absent. Deliberate deviation from extract-msg, which decoded these as
+    # ISO-8859-15: Outlook's ANSI strings are Windows-1252 (0x80 is €, not a C1 control character).
+    tree = message_tree("Euro €", "€ und Käse", ansi=True, codepage="cp1252", extra_props=[])
     # drop the codepage property the fixture adds for ansi=True
     tree["__properties_version1.0"] = tree["__properties_version1.0"][:32]
     assert body_of(cfb(tree)) == ("Euro €.html", b"<html><body>&#8364; und K&#228;se</body></html>")
@@ -245,12 +246,14 @@ def test_many_attachments_stop_at_the_member_cap_with_a_visible_marker():
 
 def test_byte_budget_marks_an_oversized_attachment_and_keeps_the_rest(monkeypatch):
     monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 5000)
+    monkeypatch.setattr(archives, "_ARCHIVE_MAX_INPUT_BYTES_FACTOR", 10**6)  # these tests exercise the decoded-byte budget, not the input cap
     shape, _ = extract(msg("R", "x", [("riesig.bin", b"z" * 6000), ("klein.pdf", PDF)]))
     assert shape == [("R.html", None), ("riesig.bin – nicht importierbar (zu groß)", []), ("klein.pdf", None)]
 
 
 def test_byte_budget_marks_an_oversized_body(monkeypatch):
     monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 100)
+    monkeypatch.setattr(archives, "_ARCHIVE_MAX_INPUT_BYTES_FACTOR", 10**6)  # these tests exercise the decoded-byte budget, not the input cap
     shape, _ = extract(msg("R", None, html=b"<p>" + b"z" * 500 + b"</p>"))
     assert shape == [("R.html – nicht importierbar (zu groß)", [])]
 

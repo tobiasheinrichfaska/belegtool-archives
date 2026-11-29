@@ -21,6 +21,7 @@ import logging
 import mimetypes
 import os
 import re
+import unicodedata
 import zipfile
 from email import policy
 from email.parser import BytesParser
@@ -68,6 +69,15 @@ _ARCHIVE_MAX_MEMBERS = BOMB_CAP_ENTRIES
 _ARCHIVE_WORK_FACTOR = 4
 _WORK_MSG = "Gesamtmenge entpackter Daten überschreitet das Limit"
 
+# Cap for the RAW input container (read fully into memory before any guard runs):
+# factor x the byte cap, read lazily so a monkeypatched byte cap applies. Enforced at the
+# top-level entry only; nested containers are already bounded by the shared budget.
+_ARCHIVE_MAX_INPUT_BYTES_FACTOR = 2
+
+# Longest leaf name we ever produce for mail parts (the extension survives truncation).
+_MAX_LEAF_NAME = 150
+_MAX_KEPT_EXT = 10
+
 # How deep we follow a container nested inside another container (#12). The
 # imported top-level container is depth 0; each level down adds 1. A container
 # found at this depth is NOT opened (it lands as "zu tief verschachtelt"),
@@ -94,6 +104,59 @@ def _fmt_size(n: int) -> str:
     if n >= 1024:
         return f"{n // 1024} KB"
     return f"{n} Bytes"
+
+
+def _input_cap() -> int:
+    return _ARCHIVE_MAX_INPUT_BYTES_FACTOR * _ARCHIVE_MAX_UNCOMPRESSED_BYTES
+
+
+def _input_too_large() -> ValueError:
+    return ValueError(f"Container zu groß (Limit: {_fmt_size(_input_cap())}).")
+
+
+def _read_input(src: Any, top_level: bool, lenient: bool = False) -> bytes:
+    """Container bytes from a path, bytes or file-like. At the top level the input cap is
+    enforced BEFORE (path size, bytes length) or while (read at most cap+1) reading."""
+    cap = _input_cap() if top_level else None
+    if isinstance(src, str):
+        if cap is not None and os.path.getsize(src) > cap:
+            raise _input_too_large()
+        with open(src, "rb") as f:
+            data = f.read() if cap is None else f.read(cap + 1)
+    elif isinstance(src, (bytes, bytearray, memoryview)):
+        data = src
+    elif hasattr(src, "read"):
+        data = src.read() if cap is None else src.read(cap + 1)
+    elif lenient:
+        data = src
+    else:
+        raise TypeError("Pfad, Bytes oder BytesIO erwartet")
+    if cap is not None and hasattr(data, "__len__") and len(data) > cap:
+        raise _input_too_large()
+    return data
+
+
+def _cap_name(name: str, extra: int = 0) -> str:
+    """Cap ``name`` at _MAX_LEAF_NAME - ``extra`` characters, keeping a short extension."""
+    limit = max(1, _MAX_LEAF_NAME - extra)
+    if len(name) <= limit:
+        return name
+    stem, ext = os.path.splitext(name)
+    if not stem or not ext or len(ext) > _MAX_KEPT_EXT or len(ext) >= limit:
+        return name[:limit].rstrip(" .") or name[:limit]
+    return stem[:limit - len(ext)].rstrip(" .") + ext
+
+
+def _safe_leaf_name(name: Any, fallback: str) -> str:
+    """One safe LEAF name for mail-derived nodes (EML/MSG): no control chars, no path
+    separators or ':' (replaced by '_', never turned into folders), no leading/trailing
+    spaces or dots, at most _MAX_LEAF_NAME characters; unusable -> ``fallback``."""
+    text = "" if name is None else str(name)
+    text = "".join(c for c in text if unicodedata.category(c) != "Cc")
+    text = re.sub(r"[/\\:]", "_", text).strip(" .")
+    if not text:
+        return fallback
+    return _cap_name(text) or fallback
 
 
 class _ArchiveTooLarge(ValueError):
@@ -271,10 +334,9 @@ def _split_member_path(name: str, max_parts: int = _MAX_PATH_DEPTH):
     parts = [p for p in (name or "").replace("\\", "/").split("/")
              if p and p not in (".", "..") and not _DRIVE_SEG.match(p)]
     if not parts:
-        # Nothing usable survived sanitizing → fall back to the raw basename so the
-        # member still imports under some name instead of vanishing.
-        raw = (name or "").replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
-        return [], (raw or (name or ""))
+        # Nothing usable survived sanitizing ('..', 'C:', '') → a safe placeholder leaf so
+        # the member still imports under some name instead of vanishing.
+        return [], "_"
     cap = max(1, min(_MAX_PATH_DEPTH, max_parts))
     if len(parts) > cap:
         return parts[:cap - 1], "/".join(parts[cap - 1:])
@@ -310,13 +372,7 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
     result = []
     budget = _budget_for(_budget, convert_member)
 
-    if isinstance(path_or_bytes, str):
-        with open(path_or_bytes, 'rb') as f:
-            data = f.read()
-    elif isinstance(path_or_bytes, (bytes, io.BytesIO)):
-        data = path_or_bytes.read() if isinstance(path_or_bytes, io.BytesIO) else path_or_bytes
-    else:
-        raise TypeError("Pfad, Bytes oder BytesIO erwartet")
+    data = _read_input(path_or_bytes, _budget is None)
 
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
@@ -534,13 +590,7 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
     result = []
     budget = _budget_for(_budget, convert_member)
 
-    if isinstance(path_or_bytes, str):
-        with open(path_or_bytes, "rb") as f:
-            data = f.read()
-    elif isinstance(path_or_bytes, io.BytesIO):
-        data = path_or_bytes.read()
-    else:
-        data = path_or_bytes
+    data = _read_input(path_or_bytes, _budget is None, lenient=True)
 
     try:
         data, compressed = _inflate_tar_stream(data, budget)
@@ -650,7 +700,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         if hasattr(date, 'strftime'):
             date = date.strftime("%Y-%m-%d")
         date = str(date or "").strip()
-        return f"{subject} {date}".strip().replace(":", "-").replace("/", "-")
+        return _safe_leaf_name(f"{subject} {date}", "Mail")
 
     def _convert_mail_body(content: Union[str, bytes], filename: str) -> Dict[str, Any]:
         try:
@@ -665,18 +715,25 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
     def _make_uniq(initial=()):
         used = set(initial)
 
+        used = {u.casefold() for u in used}
+
         def uniq(name: str) -> str:
-            # Same name twice in one container: 'Bild.png' -> 'Bild (2).png'.
-            if name not in used:
-                used.add(name)
+            # Same name twice in one container (case-insensitive, first spelling wins):
+            # 'Bild.png' + 'BILD.png' -> 'Bild.png', 'BILD (2).png'. Always a safe leaf.
+            name = _safe_leaf_name(name, "Anhang")
+            if name.casefold() not in used:
+                used.add(name.casefold())
                 return name
-            stem, ext = os.path.splitext(name)
             i = 2
-            while f"{stem} ({i}){ext}" in used:
+            while True:
+                suffix = f" ({i})"
+                stem, ext = os.path.splitext(_cap_name(name, len(suffix)))
+                cand = f"{stem}{suffix}{ext}"
+                if cand.casefold() not in used:
+                    break
                 i += 1
-            name = f"{stem} ({i}){ext}"
-            used.add(name)
-            return name
+            used.add(cand.casefold())
+            return cand
         return uniq
 
     def _member_for_attachment(content: bytes, name: str, depth: int = _depth,
@@ -703,7 +760,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             out.append(_not_importable(base_name, reason="zu groß"))
         if body:
             ext, body_bytes = body
-            file_name = uniq(f"{base_name}{ext}")
+            file_name = uniq(_safe_leaf_name(f"{base_name}{ext}", "Mail"))
             if not budget.can_take_member():  # member cap first (parity with zip/tar)
                 out.append(_not_importable(file_name, reason="Limit überschritten"))
             else:
@@ -724,7 +781,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             budget.take_member()  # every attachment node counts, stubs included
             fname = "Anhang"  # gebunden, bevor att-Zugriffe werfen können
             try:
-                fname = uniq(att.name or "Anhang")
+                fname = uniq(_safe_leaf_name(att.name, "Anhang"))
                 if att.kind == "embedded":
                     out.append(_embedded_message(att, fname, depth, folder_depth, uniq))
                 elif att.kind != "data":
@@ -749,7 +806,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         """An attached Outlook message is recursed into a folder of ITS body + attachments (extract-msg
         degraded it to "nicht importierbar"); same depth/budget rules as every nested container."""
         if not _is_nestable(fname):
-            fname = uniq((att.display_name or fname) + ".msg")
+            fname = uniq(_safe_leaf_name(att.display_name or fname, "Anhang") + ".msg")
         if depth + 1 > budget.max_depth or folder_depth + 1 >= _MAX_TOTAL_FOLDER_DEPTH:
             return _not_importable(fname, reason="zu tief verschachtelt")
         try:
@@ -760,13 +817,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
 
     result = []
 
-    if isinstance(path_or_bytes, str):
-        with open(path_or_bytes, "rb") as f:
-            data = f.read()
-    elif isinstance(path_or_bytes, (bytes, io.BytesIO)):
-        data = path_or_bytes.read() if isinstance(path_or_bytes, io.BytesIO) else path_or_bytes
-    else:
-        raise TypeError("Pfad, Bytes oder BytesIO erwartet")
+    data = _read_input(path_or_bytes, _budget is None)
 
     # Routing: ein .msg ist ein CFB-Container — dessen Signatur entscheidet ZUERST.
     # Der Marker-Schnüffler allein leitete ein .msg fehl, sobald irgendwo in den
@@ -816,7 +867,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             # Nur Struktur protokollieren, nie den Mail-Inhalt (PII).
             logger.debug("Body-Länge: %d Zeichen", len(body_content))
 
-            file_name = f"{base_name}{extension}"
+            file_name = _safe_leaf_name(f"{base_name}{extension}", "Mail")
 
             logger.debug("Aufruf _convert_mail_body mit Datei: %s", file_name)
 
@@ -887,6 +938,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
 
                 disp = (part.get("Content-Disposition") or "").lower()
                 fname = part.get_filename()
+                if fname:
+                    fname = _safe_leaf_name(fname, "Anhang")
                 maintype = part.get_content_maintype()
                 ctype = part.get_content_type()
 
@@ -899,7 +952,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                         content = None
                     if not fname:
                         subj = str(inner["subject"] or "") if inner is not None else ""
-                        fname = (subj.strip().replace(":", "-").replace("/", "-") or "Anhang")
+                        fname = _safe_leaf_name(subj, "Anhang")
                     if not fname.lower().endswith(".eml"):
                         fname += ".eml"
                     _add_leaf(content, fname)
@@ -909,8 +962,9 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     _add_leaf(part.get_payload(decode=True), fname)
                 elif maintype == "image":
                     cid = (part.get("Content-ID") or "").strip("<>")
-                    fname = fname or (f"Bild_{cid}.png" if cid else "Bild_inline.png"
-                                      if "inline" in disp else "Bild" + (_ctype_ext.get(ctype) or ".png"))
+                    fname = fname or _safe_leaf_name(
+                        f"Bild_{cid}.png" if cid else "Bild_inline.png"
+                        if "inline" in disp else "Bild" + (_ctype_ext.get(ctype) or ".png"), "Bild")
                     _add_leaf(part.get_payload(decode=True), fname)
                 elif maintype != "multipart" and not (
                         maintype == "text"
