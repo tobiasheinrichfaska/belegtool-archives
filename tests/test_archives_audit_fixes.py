@@ -53,9 +53,10 @@ def test_nested_bad_crc_zips_stop_at_cap(monkeypatch):
         archives.extract_zip_to_structure(outer.getvalue(), _budget=budget)
     except ValueError:
         pass
-    # 20 * 40 KB would be 800 KB if uncharged; the budget must hold the cap.
-    assert budget.bytes >= 100 * 1024 - 1
-    assert budget.bytes <= 100 * 1024 + 64 * 1024 + len(inner) * 20
+    # 20 * 40 KB would be 800 KB if uncharged; failed members are charged what they
+    # inflated, and the budget never exceeds the cap (no declared-size drain).
+    assert budget.bytes >= 2 * 40 * 1024
+    assert budget.bytes <= 100 * 1024
 
 
 def _tar_bytes(payload: bytes) -> bytes:
