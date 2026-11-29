@@ -1175,7 +1175,10 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                             out.append(_not_importable(name, reason=_fail_reason(e)))
                     return
 
-            if "attachment" in disp or (fname and "inline" not in disp):
+            # An inline part with a filename is an attachment unless it is text (a signature), an image (handled
+            # below, embedded images keep their own branch) or a multipart container: Apple Mail and several
+            # mobile clients send PDFs as "Content-Disposition: inline; filename=Rechnung.pdf" (R9-3).
+            if "attachment" in disp or (fname and ("inline" not in disp or maintype not in ("text", "image", "multipart"))):
                 if not fname or "." not in fname:
                     _ctype_ext = {
                         "application/pdf": ".pdf", "image/jpeg": ".jpg",

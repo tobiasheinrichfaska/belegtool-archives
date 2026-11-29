@@ -130,6 +130,7 @@ def test_inline_text_body_is_the_body_not_an_attachment():
     assert any(b"HALLO-BODY" in c for c in got.values())
 
 def test_inline_part_with_a_filename_is_not_imported_but_attachment_is():
+    # r9 (R9-3): this pin holds for TEXT parts only; an inline non-text part with a filename IS an attachment (tests/test_r9_findings.py)
     names = attachment_names(mail(b'Content-Type: text/plain; name="sig.txt"\r\nContent-Disposition: inline; filename="sig.txt"', b"x"))
     assert "sig.txt" not in names
     names = attachment_names(mail(b'Content-Type: text/plain; name="sig.txt"\r\nContent-Disposition: attachment; filename="sig.txt"', b"x"))

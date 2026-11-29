@@ -15,6 +15,10 @@ host application. Origin: split out with its full history from DigitalerUnterlag
   inflated bounded by the remaining budget; member paths become folder nodes (path traversal and drive letters
   stripped, total folder depth capped).
 - Mail: body + attachments (EML via the standard library; MSG via the own reader `msg_reader.py` on `olefile` + `compressed-rtf`, extra `msg`). An Outlook message attached to a `.msg` is recursed like any nested container.
+- Inline parts (`.eml`): a part with `Content-Disposition: inline` and a filename is an **attachment** unless it is `text/*` (a signature or a
+  text body), `image/*` (embedded images keep their own handling: imported once, named by filename or Content-ID) or `multipart/*`.
+  Apple Mail and several mobile clients send PDFs as `inline; filename=Rechnung.pdf`; those are imported, not dropped.
+  An inline part without a filename is not an attachment. A part with `Content-Disposition: attachment` is always one.
 
 ## Converting members
 
