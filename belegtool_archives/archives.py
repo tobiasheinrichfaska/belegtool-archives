@@ -21,6 +21,7 @@ import logging
 import mimetypes
 import os
 import re
+import struct
 import unicodedata
 import zipfile
 from email import policy
@@ -153,7 +154,7 @@ def _cap_name(name: str, extra: int = 0) -> str:
     return stem[:limit - len(ext)].rstrip(" .") + ext
 
 
-_RESERVED_DEVICE = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$", re.IGNORECASE)
+_RESERVED_DEVICE = re.compile(r"^(CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])$", re.IGNORECASE)
 _BARE_EXT = re.compile(r"^\.+([A-Za-z0-9]{1,10})$")
 _STRIP_CATEGORIES = {"Cc", "Cf", "Zl", "Zp"}
 
@@ -162,10 +163,12 @@ def _safe_leaf_name(name: Any, fallback: str) -> str:
     """One safe LEAF name (EML/MSG/ZIP/TAR): no control/format characters (Cc, Cf incl. bidi
     overrides and zero-width, Zl, Zp), no path separators or ':' (replaced by '_', never turned
     into folders), no trailing dots/spaces or leading spaces, at most _MAX_LEAF_NAME characters;
-    a bare extension ('.zip') becomes ``fallback`` + extension so dispatch keeps working;
-    Windows device names (CON, NUL, COM1 ...) get a '_' prefix; unusable -> ``fallback``."""
+    a bare extension ('.zip') becomes ``fallback`` + extension so dispatch keeps working
+    (EML/MSG pass 'Anhang' -> 'Anhang.zip'; ZIP/TAR members pass '_' -> '_.zip'); lone
+    surrogates (tarfile surrogateescape names) become '_';
+    Windows device names (CON, NUL, COM1, COM¹ ...) get a '_' prefix; unusable -> ``fallback``."""
     text = "" if name is None else str(name)
-    text = "".join(c for c in text
+    text = "".join(("_" if "\ud800" <= c <= "\udfff" else c) for c in text
                    if unicodedata.category(c) not in _STRIP_CATEGORIES and c != "\x85")
     text = re.sub(r"[/\\:]", "_", text).lstrip(" ").rstrip(" .")
     m = _BARE_EXT.match(text)
@@ -299,6 +302,11 @@ def _is_nestable(name: str) -> bool:
     return os.path.splitext(name or "")[1].lower() in _NESTABLE_EXTS
 
 
+class _ContainerNode(dict):
+    """Folder node that stands for a nested container member ('x.zip'); a plain dict for every
+    consumer, but never a merge target for a same-named path folder ('x.zip/a.pdf')."""
+
+
 def _extract_nested(content: bytes, name: str, depth: int, budget: "_Budget",
                     folder_depth: int = 0) -> Dict[str, Any]:
     """A member that is itself a container → recurse into it (#12).
@@ -325,7 +333,7 @@ def _extract_nested(content: bytes, name: str, depth: int, budget: "_Budget",
                                                   _folder_depth=folder_depth + 1)
     except Exception as e:  # corrupt/oversized nested container — degrade, don't abort
         return _not_importable(name, reason=str(e) or "Container nicht lesbar")
-    return {"name": name, "children": children}
+    return _ContainerNode(name=name, children=children)
 
 
 def _extract_nested_refunding(content: bytes, name: str, depth: int, budget: "_Budget",
@@ -395,11 +403,15 @@ class _MemberNamer:
 
     def __init__(self) -> None:
         self._per_folder: Dict[tuple, Callable[[str], str]] = {}
+        self._spelling: Dict[tuple, str] = {}  # folder path key -> first spelling wins
 
     def name(self, raw: str, max_parts: int):
         folders, base = _split_member_path(raw, max_parts)
         folders = [_safe_leaf_name(f, "_") for f in folders]
         key = tuple(unicodedata.normalize("NFC", f).casefold() for f in folders)
+        # Same NFC+casefold key as the leaf de-dup: 'A/x.pdf' + 'a/y.pdf' share ONE folder
+        # (first spelling), so leaves of one logical folder are de-duplicated together.
+        folders = [self._spelling.setdefault(key[:i + 1], f) for i, f in enumerate(folders)]
         uniq = self._per_folder.get(key)
         if uniq is None:
             uniq = self._per_folder[key] = _make_uniq()
@@ -407,12 +419,20 @@ class _MemberNamer:
 
 
 def _ensure_folder(children: List[Dict[str, Any]], folder_name: str) -> Dict[str, Any]:
-    """Find an existing folder dict named ``folder_name`` in ``children`` (so siblings
-    merge under one folder), else create and append one. Returns the folder dict."""
-    for c in children:
-        if "children" in c and c.get("name") == folder_name:
-            return c
-    folder = {"name": folder_name, "children": []}
+    """Find an existing PLAIN folder dict named ``folder_name`` in ``children`` (so siblings
+    merge under one folder), else create and append one. Nested-container nodes are never
+    merge targets: a colliding folder gets a distinct name ('x.zip (2)'). Returns the folder."""
+    name = folder_name
+    i = 1
+    while True:
+        for c in children:
+            if "children" in c and c.get("name") == name and not isinstance(c, _ContainerNode):
+                return c
+        if not any(c.get("name") == name for c in children):
+            break
+        i += 1
+        name = f"{folder_name} ({i})"
+    folder = {"name": name, "children": []}
     children.append(folder)
     return folder
 
@@ -428,6 +448,21 @@ def _insert_by_path(root_children: List[Dict[str, Any]], folder_parts: List[str]
     cur.append(node)
 
 
+def _declared_zip_entries(data: bytes) -> Optional[int]:
+    """Total entry count declared by the End-Of-Central-Directory record (zip64 aware), read
+    BEFORE ``ZipFile`` builds one ZipInfo per entry. None when no EOCD is found."""
+    tail_start = max(0, len(data) - (1 << 16) - 22)
+    i = data.rfind(b"PK\x05\x06", tail_start)
+    if i < 0 or i + 22 > len(data):
+        return None
+    total = struct.unpack_from("<H", data, i + 10)[0]
+    if total == 0xFFFF and i >= 20 and data[i - 20:i - 16] == b"PK\x06\x07":
+        rec = struct.unpack_from("<Q", data, i - 20 + 8)[0]  # offset of the zip64 EOCD record
+        if 0 <= rec <= len(data) - 56 and data[rec:rec + 4] == b"PK\x06\x06":
+            total = struct.unpack_from("<Q", data, rec + 32)[0]
+    return total
+
+
 def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                              _depth: int = 0, _budget: Optional["_Budget"] = None,
                              _folder_depth: int = 0,
@@ -438,6 +473,11 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
     namer = _MemberNamer()
     data = _read_input(path_or_bytes, _budget is None)
 
+    declared = _declared_zip_entries(data)
+    if declared is not None and declared > 10 * budget.max_members:
+        raise ValueError(
+            f"ZIP-Archiv enthält zu viele Einträge ({declared} > {10 * budget.max_members})."
+        )
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
             members = [info for info in zf.infolist() if not info.filename.endswith("/")]
@@ -540,7 +580,7 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     content, base, _depth, budget, _folder_depth + len(folders), charged)
                 content = None  # a refunded container must not stay alive
                 _insert_by_path(result, folders, node)
-    except zipfile.BadZipFile as e:
+    except (zipfile.BadZipFile, NotImplementedError, RecursionError) as e:
         raise ValueError("Ungültiges ZIP-Archiv") from e
 
     return result
@@ -563,30 +603,38 @@ def _tar_decompressor_factory(head: bytes):
     return None
 
 
-def _inflate_one_stream(dec, buf: bytes, room: int):
-    """Inflate ONE compressed stream, never materialising more than ``room + 1``
-    bytes. Returns ``(bytes, truncated)`` — truncated means the input ended before
-    the stream did. Handles both input-styles: zlib re-feeds ``unconsumed_tail``,
-    bz2/lzma buffer internally and continue on ``decompress(b"", n)``."""
+_STREAM_FEED = 1 << 16  # input fed per call: unused_data stays <= this, never the whole rest
+_MAX_TAR_STREAMS = 1000  # concatenated gzip/bz2/xz members per tar (pigz/pbzip2 use few)
+_STREAM_WORK_COST = 1024  # work charged per stream, so empty members are not free
+
+
+def _inflate_one_stream(dec, mv, start: int, room: int):
+    """Inflate ONE compressed stream from ``mv[start:]``, never materialising more than
+    ``room + 1`` bytes and never copying the remaining input (it is fed in slices of
+    ``_STREAM_FEED``). Returns ``(bytes, truncated, end)``: ``truncated`` means the input ended
+    before the stream did, ``end`` is the offset just behind the stream. Handles both
+    input-styles: zlib re-feeds ``unconsumed_tail``, bz2/lzma buffer internally and continue
+    on ``decompress(b"", n)``."""
     out = bytearray()
-    data = buf
+    pos = start
+    n = len(mv)
     while True:
         space = room + 1 - len(out)
         if space <= 0:
-            return bytes(out), False  # over the cap — the caller raises
+            return bytes(out), False, pos  # over the cap — the caller raises
+        piece = mv[pos:pos + _STREAM_FEED]
         try:
-            chunk = dec.decompress(data, min(space, 1 << 20))
+            chunk = dec.decompress(piece, min(space, 1 << 20))
         except Exception as e:
             e.partial = bytes(out)  # so the caller can charge what was already inflated
             raise
         out += chunk
         if dec.eof:
-            return bytes(out), False
-        data = getattr(dec, "unconsumed_tail", b"")
-        if not data and not chunk:
-            return bytes(out), True  # no progress, nothing pending → truncated
-        if not getattr(dec, "unconsumed_tail", b""):
-            data = b""
+            return bytes(out), False, pos + len(piece) - len(dec.unused_data)
+        tail = getattr(dec, "unconsumed_tail", None)
+        pos += len(piece) - (len(tail) if tail else 0)
+        if not chunk and pos >= n and not tail:
+            return bytes(out), True, pos  # no progress, nothing pending → truncated
 
 
 def _inflate_tar_stream(data: bytes, budget: "_Budget"):
@@ -609,11 +657,18 @@ def _inflate_tar_stream(data: bytes, budget: "_Budget"):
     limit = budget.read_room
     work_bound = budget.work_bound
     out = bytearray()
-    buf = data
+    mv = memoryview(data)
+    pos = 0
+    streams = 0
     while True:
+        streams += 1
+        budget.take_work(_STREAM_WORK_COST)  # empty members inflate 0 bytes: charge per stream
+        if streams > _MAX_TAR_STREAMS:
+            budget.take_bytes(len(out))
+            raise ValueError("Ungültiges TAR-Archiv (zu viele Datenströme)")
         dec = make()
         try:
-            part, truncated = _inflate_one_stream(dec, buf, limit - len(out))
+            part, truncated, pos = _inflate_one_stream(dec, mv, pos, limit - len(out))
         except _ArchiveTooLarge:
             raise
         except Exception as e:
@@ -636,8 +691,7 @@ def _inflate_tar_stream(data: bytes, budget: "_Budget"):
             budget.take_bytes(len(out))
             budget.take_work(len(out))
             raise ValueError("Ungültiges TAR-Archiv (unvollständig komprimiert)")
-        buf = dec.unused_data
-        if not buf or _tar_decompressor_factory(buf[:10]) is None:
+        if pos >= len(mv) or _tar_decompressor_factory(bytes(mv[pos:pos + 10])) is None:
             break  # drained (trailing bytes, if any, are the tar parser's problem)
     # Success: charge the inflated stream once (nested tgz with zero padding must
     # not inflate beyond the cap for free); members are then not charged again.
@@ -748,7 +802,9 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     raise
                 except Exception as e:
                     _insert_by_path(result, folders, _not_importable(base, reason=str(e)))
-    except tarfile.TarError as e:
+    except (tarfile.TarError, RecursionError, RuntimeError) as e:
+        # RecursionError (hundreds of chained LongLink/PAX headers make tf.next() recurse)
+        # is a RuntimeError subclass; nested containers degrade through _extract_nested.
         raise ValueError("Ungültiges TAR-Archiv") from e
 
     return result
