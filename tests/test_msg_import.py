@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: Copyright (C) 2026 Tobias Heinrich
-"""Outlook .msg import with SYNTHETIC .msg files (tests/msg_fixture.py writes real CFB/MSG files; extract_msg
-reads them). Found 2026-10-18 while adding .msg support to a sibling tool:
+"""Outlook .msg import with SYNTHETIC .msg files (tests/msg_fixture.py writes real CFB/MSG files; the own
+reader in belegtool_archives/msg_reader.py reads them). Found 2026-10-18 while adding .msg support to a sibling tool:
 
 `archives.extract_email_to_structure` used to decide .eml vs .msg by searching the raw bytes for
 b"Content-Type:" or b"From:". A .msg carries its attachments' bytes unencoded inside the OLE container, so a

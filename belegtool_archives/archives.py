@@ -131,6 +131,12 @@ def _read_input(src: Any, top_level: bool, lenient: bool = False) -> bytes:
         data = src
     else:
         raise TypeError("Pfad, Bytes oder BytesIO erwartet")
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        # len() of a memoryview counts items, not bytes: measure nbytes, then hand every
+        # downstream consumer plain bytes.
+        if cap is not None and memoryview(data).nbytes > cap:
+            raise _input_too_large()
+        return bytes(data)
     if cap is not None and hasattr(data, "__len__") and len(data) > cap:
         raise _input_too_large()
     return data
@@ -147,16 +153,57 @@ def _cap_name(name: str, extra: int = 0) -> str:
     return stem[:limit - len(ext)].rstrip(" .") + ext
 
 
+_RESERVED_DEVICE = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$", re.IGNORECASE)
+_BARE_EXT = re.compile(r"^\.+([A-Za-z0-9]{1,10})$")
+_STRIP_CATEGORIES = {"Cc", "Cf", "Zl", "Zp"}
+
+
 def _safe_leaf_name(name: Any, fallback: str) -> str:
-    """One safe LEAF name for mail-derived nodes (EML/MSG): no control chars, no path
-    separators or ':' (replaced by '_', never turned into folders), no leading/trailing
-    spaces or dots, at most _MAX_LEAF_NAME characters; unusable -> ``fallback``."""
+    """One safe LEAF name (EML/MSG/ZIP/TAR): no control/format characters (Cc, Cf incl. bidi
+    overrides and zero-width, Zl, Zp), no path separators or ':' (replaced by '_', never turned
+    into folders), no trailing dots/spaces or leading spaces, at most _MAX_LEAF_NAME characters;
+    a bare extension ('.zip') becomes ``fallback`` + extension so dispatch keeps working;
+    Windows device names (CON, NUL, COM1 ...) get a '_' prefix; unusable -> ``fallback``."""
     text = "" if name is None else str(name)
-    text = "".join(c for c in text if unicodedata.category(c) != "Cc")
-    text = re.sub(r"[/\\:]", "_", text).strip(" .")
+    text = "".join(c for c in text
+                   if unicodedata.category(c) not in _STRIP_CATEGORIES and c != "\x85")
+    text = re.sub(r"[/\\:]", "_", text).lstrip(" ").rstrip(" .")
+    m = _BARE_EXT.match(text)
+    if m:
+        text = f"{fallback}.{m.group(1)}"
+    else:
+        text = text.lstrip(".").lstrip(" ")
     if not text:
         return fallback
+    if _RESERVED_DEVICE.match(text.split(".", 1)[0].rstrip(" ")):
+        text = "_" + text
     return _cap_name(text) or fallback
+
+
+def _make_uniq(initial=()):
+    """Per-container name de-duplicator: case-insensitive, Unicode-normalised (NFC), first
+    spelling wins: 'Bild.png' + 'BILD.png' -> 'Bild.png', 'BILD (2).png'. Always a safe leaf."""
+    def key(n: str) -> str:
+        return unicodedata.normalize("NFC", n).casefold()
+
+    used = {key(u) for u in initial}
+
+    def uniq(name: str) -> str:
+        name = _safe_leaf_name(name, "Anhang")
+        if key(name) not in used:
+            used.add(key(name))
+            return name
+        i = 2
+        while True:
+            suffix = f" ({i})"
+            stem, ext = os.path.splitext(_cap_name(name, len(suffix)))
+            cand = f"{stem}{suffix}{ext}"
+            if key(cand) not in used:
+                break
+            i += 1
+        used.add(key(cand))
+        return cand
+    return uniq
 
 
 class _ArchiveTooLarge(ValueError):
@@ -339,8 +386,24 @@ def _split_member_path(name: str, max_parts: int = _MAX_PATH_DEPTH):
         return [], "_"
     cap = max(1, min(_MAX_PATH_DEPTH, max_parts))
     if len(parts) > cap:
-        return parts[:cap - 1], "/".join(parts[cap - 1:])
+        return parts[:cap - 1], "_".join(parts[cap - 1:])
     return parts[:-1], parts[-1]
+
+
+class _MemberNamer:
+    """Sanitizes folder/leaf names of one ZIP/TAR container and de-duplicates leaves per folder."""
+
+    def __init__(self) -> None:
+        self._per_folder: Dict[tuple, Callable[[str], str]] = {}
+
+    def name(self, raw: str, max_parts: int):
+        folders, base = _split_member_path(raw, max_parts)
+        folders = [_safe_leaf_name(f, "_") for f in folders]
+        key = tuple(unicodedata.normalize("NFC", f).casefold() for f in folders)
+        uniq = self._per_folder.get(key)
+        if uniq is None:
+            uniq = self._per_folder[key] = _make_uniq()
+        return folders, uniq(_safe_leaf_name(base, "_"))
 
 
 def _ensure_folder(children: List[Dict[str, Any]], folder_name: str) -> Dict[str, Any]:
@@ -372,6 +435,7 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
     result = []
     budget = _budget_for(_budget, convert_member)
 
+    namer = _MemberNamer()
     data = _read_input(path_or_bytes, _budget is None)
 
     try:
@@ -401,7 +465,7 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 # A member path like "ordner/datei.pdf" becomes a folder node + leaf,
                 # not a leaf literally named "ordner/datei.pdf"; siblings merge. The
                 # per-member path cap shrinks as the TOTAL depth budget runs out.
-                folders, base = _split_member_path(
+                folders, base = namer.name(
                     info.filename, _MAX_TOTAL_FOLDER_DEPTH - _folder_depth)
                 if not budget.can_take_member():
                     result.append(_not_importable("Weitere Einträge", reason="Limit überschritten"))
@@ -590,6 +654,7 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
     result = []
     budget = _budget_for(_budget, convert_member)
 
+    namer = _MemberNamer()
     data = _read_input(path_or_bytes, _budget is None, lenient=True)
 
     try:
@@ -638,7 +703,7 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             for member in file_members:
                 # Keep the tar's own subfolders as folder nodes (and distinct basenames
                 # across folders) instead of flattening every member to its basename.
-                folders, base = _split_member_path(
+                folders, base = namer.name(
                     member.name, _MAX_TOTAL_FOLDER_DEPTH - _folder_depth)
                 if not budget.can_take_member():
                     result.append(_not_importable("Weitere Einträge", reason="Limit überschritten"))
@@ -711,30 +776,6 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             return {"name": filename, "content": _convert(budget, content, filename)}
         except Exception:
             return _not_importable(filename)
-
-    def _make_uniq(initial=()):
-        used = set(initial)
-
-        used = {u.casefold() for u in used}
-
-        def uniq(name: str) -> str:
-            # Same name twice in one container (case-insensitive, first spelling wins):
-            # 'Bild.png' + 'BILD.png' -> 'Bild.png', 'BILD (2).png'. Always a safe leaf.
-            name = _safe_leaf_name(name, "Anhang")
-            if name.casefold() not in used:
-                used.add(name.casefold())
-                return name
-            i = 2
-            while True:
-                suffix = f" ({i})"
-                stem, ext = os.path.splitext(_cap_name(name, len(suffix)))
-                cand = f"{stem}{suffix}{ext}"
-                if cand.casefold() not in used:
-                    break
-                i += 1
-            used.add(cand.casefold())
-            return cand
-        return uniq
 
     def _member_for_attachment(content: bytes, name: str, depth: int = _depth,
                                folder_depth: int = _folder_depth, charged: int = 0) -> Dict[str, Any]:

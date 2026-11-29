@@ -13,8 +13,6 @@ import io
 import tarfile
 import zipfile
 
-import pytest
-
 from belegtool_archives import archives
 from helpers import create_valid_pdf
 

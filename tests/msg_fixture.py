@@ -188,7 +188,6 @@ def message_tree(subject="Belege", body="Anbei die Belege.", attachments=(), *, 
     sent        timezone-aware datetime for PidTagClientSubmitTime 0x0039; unsent=True sets MSGFLAG_UNSENT
     header      size of the message's property-stream header: 32 for a root message, 24 for an embedded one
     """
-    import encodings
     strings = _Strings(ansi, codepage)
     tree = {"__nameid_version1.0": {"__substg1.0_00020102": b"", "__substg1.0_00030102": b"",
                                    "__substg1.0_00040102": b""}} if header == 32 else {}

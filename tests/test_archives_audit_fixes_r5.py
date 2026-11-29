@@ -6,7 +6,6 @@ import gzip
 import io
 import tarfile
 import zipfile
-from email.message import EmailMessage
 
 import pytest
 
@@ -71,7 +70,8 @@ def test_b1_zip_junk_with_honest_small_cap_members(cap):
     data = _zip({f"j{i}.zip": junk for i in range(30)}, deflate=True)
     budget = archives._new_budget()
     out = archives.extract_zip_to_structure(data, _budget=budget)
-    assert budget.bytes >= 30 * len(junk) * 0.99 or budget.bytes_remaining <= 0
+    assert out
+    assert budget.bytes == 30 * len(junk)
     assert all("nicht importierbar" in n["name"] for n in out)
 
 
@@ -79,6 +79,7 @@ def test_b1_tar_junk_named_zip_is_charged(cap):
     junk = b"\0" * (CAP // 40)
     budget = archives._new_budget()
     out = archives.extract_tar_to_structure(_tar({f"j{i}.zip": junk for i in range(30)}), _budget=budget)
+    assert out
     assert budget.bytes == 30 * len(junk)
     assert all("nicht importierbar" in n["name"] for n in out)
 
@@ -184,7 +185,7 @@ def test_b2_sparse_nestable_not_refunded_below_stream(cap):
     except ValueError:
         pass
     assert budget.bytes <= CAP
-    assert budget.bytes >= 0
+    assert budget.bytes == 30720  # observed: the sparse nested tar is charged up to the stream's refusal point
 
 
 def test_b2_normal_tgz_unchanged(cap):

@@ -47,7 +47,7 @@ For hosts that inject `convert_member`:
 
 ```
 pip install .                      # from this directory
-pip install ".[msg]"               # + .msg support (extract-msg, GPLv3 - see below)
+pip install ".[msg]"               # + .msg support (olefile + compressed-rtf, both permissive - see below)
 pip install "belegtool-archives @ git+https://github.com/tobiasheinrichfaska/belegtool-archives.git@v0.1.0"
 pip install -e .[dev] && pytest    # development
 ```
@@ -57,8 +57,9 @@ pip install -e .[dev] && pytest    # development
 `.msg` support is an own reader (`belegtool_archives/msg_reader.py`, `rtf_deencap.py`) on two **permissive** packages, installed by the
 extra `msg`: **`olefile` 0.47 - BSD-2-Clause** (PyPI: `License: BSD`, classifier "BSD License", wheel `LICENSE.txt` = two-clause BSD) and
 **`compressed-rtf` 1.0.7 - MIT** (PyPI: `license_expression: MIT`). They replace `extract-msg` (GPLv3) and its dependency RTFDE (LGPLv3),
-which are no longer imported, listed or bundled (guarded by `tests/test_no_gpl_msg_deps.py` in the main repository). Without the extra,
-`.msg` files degrade to "nicht importierbar" and everything else works.
+which are no longer imported, listed or bundled. (A guard test against these GPL/LGPL dependencies lives in the main repository, not in this
+one.) Without the extra, a top-level `.msg` input raises `ValueError('MSG-Unterstützung nicht installiert ...')`; a `.msg` nested inside a
+ZIP/TAR/EML/MSG degrades to a "nicht importierbar" member, and everything else works.
 
 Behaviour notes (pinned in `tests/test_msg_parity.py` / `tests/test_msg_reader.py`): body priority HTML (0x1013, bytes as stored) > HTML
 unwrapped from an encapsulated RTF (`\fromhtml1`, simplified de-encapsulation, no RTFDE) > plain text turned into minimal HTML > raw RTF as

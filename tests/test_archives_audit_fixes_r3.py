@@ -8,7 +8,6 @@ import os
 import sys
 import tarfile
 import zipfile
-import zlib
 from email.message import EmailMessage
 
 import pytest
@@ -52,13 +51,13 @@ def test_z2_truncated_tgz_charges_inflated_bytes():
 
 
 def test_z2_corrupt_stream_charges_partial_output():
-    good = zlib.compress(_tar(b"B" * 300_000))
     bad = gzip.compress(_tar(b"B" * 300_000))
     bad = bad[:200] + b"\xff" * 20 + bad[220:]
     budget = archives._new_budget()
     with pytest.raises(ValueError):
         archives.extract_tar_to_structure(bad, _budget=budget)
-    assert budget.bytes >= 0 and good  # error path must not raise anything but ValueError
+    # observed: the corrupt stream is rejected before any inflated output is charged
+    assert budget.bytes == 0
 
 
 def test_z2_corrupt_bz2_error_path_charges(monkeypatch):
@@ -68,7 +67,7 @@ def test_z2_corrupt_bz2_error_path_charges(monkeypatch):
     budget = archives._new_budget()
     with pytest.raises(ValueError):
         archives.extract_tar_to_structure(bad, _budget=budget)
-    assert budget.bytes >= 0
+    assert budget.bytes == 0
 
 
 def test_z2_many_truncated_tgz_in_zip_stop_at_cap(monkeypatch):

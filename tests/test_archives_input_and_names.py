@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Tobias Heinrich
 """Input-size cap for the raw container (all entry points), central leaf-name sanitizing for EML/MSG,
 case-insensitive de-duplication."""
-import gzip
 import io
 import tarfile
 import zipfile
@@ -217,7 +216,7 @@ def test_eml_subject_with_nul_backslash_and_long():
     out = archives.extract_email_to_structure(_eml_with("f.pdf", subject="a\x00b\\c:d/e"))
     assert out[0]["name"].startswith("ab_c_d_e") and ".." not in out[0]["name"]
     out = archives.extract_email_to_structure(_eml_with("f.pdf", subject="S" * 400))
-    assert len(out[0]["name"]) <= 150 and out[0]["name"].endswith(".html") or out[0]["name"].endswith(".txt")
+    assert len(out[0]["name"]) <= 150 and (out[0]["name"].endswith(".html") or out[0]["name"].endswith(".txt"))
 
 
 def test_eml_empty_subject_after_sanitizing_falls_back_to_mail():

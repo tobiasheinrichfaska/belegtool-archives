@@ -97,7 +97,6 @@ def test_fallback_skip_does_not_leak_out_of_its_group():
 
 def test_fallback_skip_does_not_leak_into_a_new_group():
     data = b"{\\rtf1\\fromtext\\uc1 \\u8217{Hello}}"
-    assert deencapsulate(data) == ("text", "’ello") or deencapsulate(data) == ("text", "’Hello")
     # Pinned behaviour: the fallback belongs to the \u in the parent; the group that follows starts clean.
     assert deencapsulate(data) == ("text", "’Hello")
 
