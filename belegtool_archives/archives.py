@@ -151,6 +151,8 @@ def _read_input(src: Any, top_level: bool, lenient: bool = False) -> bytes:
             # checked on the opened descriptor (no stat/open race).
             fd = os.open(src, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
         except OSError as e:
+            if os.path.isdir(src):  # Windows refuses os.open on a directory (PermissionError): same message as POSIX
+                raise ValueError("Pfad ist keine reguläre Datei") from e
             raise ValueError("Datei nicht gefunden oder nicht lesbar") from e
         try:
             try:
@@ -631,10 +633,9 @@ def _declared_zip_entries(data: bytes) -> Optional[int]:
     return total
 
 
-def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
-                             _depth: int = 0, _budget: Optional["_Budget"] = None,
-                             _folder_depth: int = 0,
-                             convert_member: Optional[ConvertMember] = None) -> List[Dict[str, Any]]:
+def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], convert_member: Optional[ConvertMember] = None,
+                             *, _depth: int = 0, _budget: Optional["_Budget"] = None,
+                             _folder_depth: int = 0) -> List[Dict[str, Any]]:
     result = _Siblings()
     budget = _budget_for(_budget, convert_member)
 
@@ -882,10 +883,9 @@ def _inflate_tar_stream(data: bytes, budget: "_Budget"):
     return bytes(out), True
 
 
-def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
-                             _depth: int = 0, _budget: Optional["_Budget"] = None,
-                             _folder_depth: int = 0,
-                             convert_member: Optional[ConvertMember] = None) -> List[Dict[str, Any]]:
+def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], convert_member: Optional[ConvertMember] = None,
+                             *, _depth: int = 0, _budget: Optional["_Budget"] = None,
+                             _folder_depth: int = 0) -> List[Dict[str, Any]]:
     import tarfile
     result = _Siblings()
     budget = _budget_for(_budget, convert_member)
@@ -916,7 +916,8 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
                     raise ValueError(
                         f"TAR-Archiv enthält zu viele Einträge (> {walk_limit})."
                     )
-                if m.isfile() and not _is_os_metadata(m.name):
+                # links become a visible stub below (never opened or followed); dirs/FIFOs/devices stay skipped
+                if (m.isfile() or m.islnk() or m.issym()) and not _is_os_metadata(m.name):
                     file_members.append(m)
                     if len(file_members) > budget.max_members:
                         raise ValueError(
@@ -924,7 +925,7 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
                         )
 
             # Per-container cheap pre-checks against TAR-Bomben (declared sizes).
-            total_uncompressed = sum(m.size for m in file_members)
+            total_uncompressed = sum(m.size for m in file_members if m.isfile())
             # Compressed: the inflated stream was charged once and covers members up to
             # its size (sparse members expand beyond it and are charged for the excess).
             stream_credit = len(data) if compressed else 0
@@ -945,6 +946,9 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
                     result.append(_not_importable("Weitere Einträge", reason="Limit überschritten"))
                     break
                 budget.take_member()
+                if not member.isfile():  # hard / symbolic link: placeholder only, the target is never touched
+                    _insert_by_path(result, folders, _not_importable(base, reason="Verknüpfung"))
+                    continue
                 if budget.read_room + stream_credit <= 0:  # spent budget degrades, never aborts
                     _insert_by_path(result, folders, _not_importable(base, reason="Limit überschritten"))
                     continue
@@ -1044,10 +1048,9 @@ def _scan_eml_bytes(data: bytes) -> None:
             raise ValueError(f"E-Mail enthält einen zu langen Kopfzeilenblock (> {limit // 1024} KiB)")
 
 
-def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
-                               _depth: int = 0, _budget: Optional["_Budget"] = None,
-                               _folder_depth: int = 0,
-                               convert_member: Optional[ConvertMember] = None) -> List[Dict[str, Any]]:
+def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], convert_member: Optional[ConvertMember] = None,
+                               *, _depth: int = 0, _budget: Optional["_Budget"] = None,
+                               _folder_depth: int = 0) -> List[Dict[str, Any]]:
     budget = _budget_for(_budget, convert_member)
 
     def _build_base_name(subject: Optional[str], date) -> str:

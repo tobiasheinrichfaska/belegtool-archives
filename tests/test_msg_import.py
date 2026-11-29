@@ -10,6 +10,8 @@ lost, silently. Fixed 2026-11-04: the OLE/CFB signature (D0 CF 11 E0 A1 B1 1A E1
 """
 import email.message
 
+import pytest
+
 from belegtool_archives import archives
 from helpers import create_valid_pdf
 from msg_fixture import msg
@@ -37,12 +39,14 @@ def test_the_fixture_is_a_real_msg():
     assert data[:8] == OLE_SIGNATURE
 
 
+@pytest.mark.needs_msg
 def test_a_plain_msg_imports_its_body_and_attachment():
     data = msg("Rechnung", "Anbei.", [("Rechnung.pdf", create_valid_pdf())])
     names = _names(archives.extract_email_to_structure(data))
     assert "Rechnung.pdf" in names and any(n.startswith("Rechnung") and n != "Rechnung.pdf" for n in names)
 
 
+@pytest.mark.needs_msg
 def test_a_forwarded_msg_keeps_its_attachments():
     # FIXED 2026-11-04 (audit fix round): routing now checks the CFB signature first,
     # so the b"From:" inside the container no longer misroutes the .msg to the EML

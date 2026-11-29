@@ -10,6 +10,8 @@ budget (decoded bytes + member count) is SHARED across all nesting levels so nes
 containers can't compound the per-container caps.
 """
 import io
+
+import pytest
 import tarfile
 import zipfile
 
@@ -143,6 +145,7 @@ def test_forwarded_eml_attachment_is_recursed():
 
 
 # ----------------------------------------------- cross kind: zip inside a .msg
+@pytest.mark.needs_msg
 def test_zip_attachment_in_msg_is_recursed():
     pdf = create_valid_pdf(pages=1)
     inner = _zip_bytes({"m.pdf": pdf})

@@ -24,11 +24,11 @@ host application. Origin: split out with its full history from DigitalerUnterlag
 
 Exported by `belegtool_archives/__init__.py` (`__all__`):
 
-- `extract_zip_to_structure(path_or_bytes, *, convert_member=None)`: ZIP archive to a list of nodes.
-- `extract_tar_to_structure(path_or_bytes, *, convert_member=None)`: tar archive, optionally gzip, bzip2 or xz compressed.
-- `extract_email_to_structure(path_or_bytes, *, convert_member=None)`: one mail, EML or MSG. The format is decided by the file signature
+- `extract_zip_to_structure(path_or_bytes, convert_member=None)`: ZIP archive to a list of nodes.
+- `extract_tar_to_structure(path_or_bytes, convert_member=None)`: tar archive, optionally gzip, bzip2 or xz compressed.
+- `extract_email_to_structure(path_or_bytes, convert_member=None)`: one mail, EML or MSG. The format is decided by the file signature
   (CFB means MSG).
-- `convert_member`: keyword-only in all three functions. It is the host callable described under [Converter contract](#converter-contract).
+- `convert_member`: the second parameter of all three functions, positional or keyword; everything after it is internal and keyword-only. It is the host callable described under [Converter contract](#converter-contract).
 - `ConvertMember`: type alias of that callable, `Callable[[bytes, str], bytes | io.BytesIO]`.
 - `unsupported_zip_member(info)`: returns a German reason string when a `zipfile.ZipInfo` uses a refused compression method, and `""` otherwise.
 - `BOMB_CAP_BYTES`: the decoded-byte cap of one import, 500 MB.
@@ -43,12 +43,23 @@ Each `path_or_bytes` argument accepts a file path, `bytes`, or a binary file obj
 The library does not convert images, Office files or HTML. The host injects a callable:
 
 ```python
+import io
+import zipfile
+
 from belegtool_archives import extract_zip_to_structure
 
-def convert_member(content: bytes, name: str):   # return PDF bytes or io.BytesIO; raise on failure
-    ...
+PDF = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R/Size 4>>\n%%EOF\n"
 
-tree = extract_zip_to_structure(data, convert_member=convert_member)
+def convert_member(content: bytes, name: str):   # return PDF bytes or io.BytesIO; raise on failure
+    return PDF                                   # a real host renders the image/Office/HTML member here
+
+buf = io.BytesIO()
+with zipfile.ZipFile(buf, "w") as z:
+    z.writestr("scan.png", b"not really a png")
+    z.writestr("invoice.pdf", PDF)
+
+tree = extract_zip_to_structure(buf.getvalue(), convert_member)   # or convert_member=convert_member
+print([node["name"] for node in tree])
 ```
 
 Without `convert_member`, only `.pdf` members pass through (see [Converter contract](#converter-contract) for the PDF check). Every other
@@ -112,11 +123,12 @@ For hosts that inject `convert_member`:
 
 - Nameless signature and delivery-report parts of a mail: `application/pgp-signature`, `application/pkcs7-signature`,
   `application/x-pkcs7-signature`, `message/delivery-status`, `message/disposition-notification` and `message/feedback-report`.
-- ZIP directory entries, and TAR entries that are not regular files (directories, links, devices).
+- ZIP directory entries, and TAR entries that are neither regular files nor links (directories, FIFOs, devices).
 - macOS metadata in ZIP and TAR, also when nested: the `__MACOSX/` tree, AppleDouble sidecars (`._*`) and `.DS_Store`. Other dotfiles are kept.
 
 **Stub labels** (each one is `<label> – nicht importierbar (<reason>)`):
 
+- `<member name>` with reason `Verknüpfung`: a TAR symbolic or hard link. The stub counts as a member; the link target is never opened or followed.
 - `Weitere Einträge` (ZIP/TAR), `Weitere Anhänge` (MSG) and `Weitere Teile` (EML) with reason `Limit überschritten`: the member limit is
   reached, and the rest of the container is not read.
 - `zu tief verschachtelt`: the nesting limit or the total folder-depth limit is reached, and the container is not opened.
@@ -189,7 +201,7 @@ Declared sizes (ZIP, TAR) are only a cheap pre-check. The bytes that actually de
 ```
 pip install .                      # from this directory
 pip install ".[msg]"               # + .msg support (olefile + compressed-rtf, both permissive - see below)
-pip install "belegtool-archives @ git+https://github.com/tobiasheinrichfaska/belegtool-archives.git@v0.1.0"
+pip install "belegtool-archives @ git+https://github.com/tobiasheinrichfaska/belegtool-archives.git"   # pin a commit/tag you tested
 pip install -e .[dev] && pytest    # development
 ```
 

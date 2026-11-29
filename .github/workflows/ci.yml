@@ -6,6 +6,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
@@ -32,3 +35,16 @@ jobs:
       - run: python -m pytest
       - name: Import check (isolated mode)
         run: python -I -c "import belegtool_archives"
+
+  test-no-extras:
+    # The optional .msg extras (olefile, compressed-rtf) are absent: .msg tests must skip, everything else must pass.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e . pytest
+      - run: python -m pytest -rs

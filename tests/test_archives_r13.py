@@ -112,20 +112,44 @@ def test_read_input_regular_file_empty_and_cap(tmp_path):
         archives._read_input(str(tmp_path / "missing"), True)
 
 
+def test_read_input_directory_message_is_platform_neutral(tmp_path, monkeypatch):
+    """Windows: os.open on a directory raises PermissionError instead of succeeding."""
+    real_open = os.open
+
+    def win_open(path, flags, *a, **k):
+        if os.path.isdir(path):
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, flags, *a, **k)
+    monkeypatch.setattr(os, "open", win_open)
+    with pytest.raises(ValueError, match="keine reguläre Datei"):
+        archives._read_input(str(tmp_path), True)
+    with pytest.raises(ValueError, match="nicht gefunden"):
+        archives._read_input(str(tmp_path / "missing"), True)
+
+
 def test_read_input_closes_descriptor_on_refusal(tmp_path, monkeypatch):
     closed = []
-    real_close = os.close
+    opened = []
+    real_close, real_open = os.close, os.open
+
+    def spy_open(*a, **k):
+        fd = real_open(*a, **k)
+        opened.append(fd)
+        return fd
+    monkeypatch.setattr(os, "open", spy_open)
     monkeypatch.setattr(os, "close", lambda fd: (closed.append(fd), real_close(fd))[1])
     with pytest.raises(ValueError):
         archives._read_input(str(tmp_path), True)
-    assert len(closed) == 1
+    # POSIX opens the directory (then must close it once); Windows refuses the open (nothing to close).
+    assert closed == opened and len(closed) <= 1
     monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 1)
     p = tmp_path / "f.bin"
     p.write_bytes(b"abcdef")
     closed.clear()
+    opened.clear()
     with pytest.raises(ValueError, match="zu groß"):
         archives._read_input(str(p), True)
-    assert len(closed) == 1
+    assert len(opened) == 1 and closed == opened
 
 
 def test_read_input_works_without_o_nonblock(tmp_path, monkeypatch):

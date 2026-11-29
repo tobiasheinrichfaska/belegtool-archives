@@ -117,30 +117,36 @@ def test_crlf_boundaries_are_counted_once(monkeypatch):
 
 
 # ---- 4: main_body falls back past an oversized candidate ----
-BIG_RTF = lzfu_compressed(b"{\\rtf1 " + b"a" * 5000 + b"}")
+def _big_rtf():
+    return lzfu_compressed(b"{\\rtf1 " + b"a" * 5000 + b"}")
 
 
+@pytest.mark.needs_msg
 def test_main_body_uses_text_when_rtf_exceeds_the_cap():
-    m = msg_reader.open_msg(msg("S", "Hallo", rtf=BIG_RTF))
+    m = msg_reader.open_msg(msg("S", "Hallo", rtf=_big_rtf()))
     assert m.main_body(cap=1000) == (".txt", b"Hallo")
 
 
+@pytest.mark.needs_msg
 def test_main_body_uses_text_when_html_stream_exceeds_the_cap():
     m = msg_reader.open_msg(msg("S", "Hallo", html=b"<p>" + b"x" * 5000 + b"</p>"))
     assert m.main_body(cap=1000) == (".txt", b"Hallo")
 
 
+@pytest.mark.needs_msg
 def test_main_body_still_raises_when_nothing_fits():
-    m = msg_reader.open_msg(msg("S", None, rtf=BIG_RTF))
+    m = msg_reader.open_msg(msg("S", None, rtf=_big_rtf()))
     with pytest.raises(msg_reader.MsgTooLarge):
         m.main_body(cap=1000)
 
 
+@pytest.mark.needs_msg
 def test_main_body_without_any_body_is_none():
     assert msg_reader.open_msg(msg("S", None)).main_body(cap=1000) is None
 
 
 # ---- 5: failed body reads are charged to the work counter ----
+@pytest.mark.needs_msg
 def test_failed_body_reads_exhaust_the_work_budget(monkeypatch):
     monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 2000)  # work limit 8000
     monkeypatch.setattr(archives, "_ARCHIVE_MAX_INPUT_BYTES_FACTOR", 1000)

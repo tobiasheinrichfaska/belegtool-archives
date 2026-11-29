@@ -115,6 +115,7 @@ def test_unusable_extension_octet_stream_untouched():
     assert any(n.startswith("Belege.2024") and not n.startswith("Belege.2024.") for n in names), names
 
 
+@pytest.mark.needs_msg
 def test_unusable_extension_msg_attachment_recursed():
     inner = msg("Innen", "Text")
     raw = _mixed(_part(b"Content-Type: application/vnd.ms-outlook\r\n"
@@ -131,6 +132,7 @@ def test_eml_attachment_jpeg_named_pdf_rejected():
     assert any(n["name"].startswith("Foto.pdf – nicht importierbar") for n in nodes), _names(nodes)
 
 
+@pytest.mark.needs_msg
 def test_msg_attachment_jpeg_named_pdf_rejected():
     nodes = archives.extract_email_to_structure(msg("S", "Text", [("Foto.pdf", JPEG)]))
     assert not any(n["name"] == "Foto.pdf" for n in nodes), _names(nodes)
@@ -143,6 +145,7 @@ def test_mail_body_garbage_converter_output_rejected():
     assert nodes and all("content" not in n for n in nodes), _names(nodes)
 
 
+@pytest.mark.needs_msg
 def test_msg_body_garbage_converter_output_rejected():
     nodes = archives.extract_email_to_structure(msg("S", "Text"), convert_member=lambda c, n: b"not a pdf")
     assert all("content" not in n for n in nodes), _names(nodes)
@@ -157,6 +160,7 @@ def test_bodyless_eml_has_no_phantom_body_stub():
 
 
 # ---- 6: MSG body budget ----
+@pytest.mark.needs_msg
 def test_msg_body_read_is_capped_by_budget_and_charged(monkeypatch):
     caps = []
     orig = msg_reader.MsgMessage._stream_path
@@ -175,6 +179,7 @@ def test_msg_body_read_is_capped_by_budget_and_charged(monkeypatch):
     assert any("zu groß" in n["name"] for n in nodes), _names(nodes)
 
 
+@pytest.mark.needs_msg
 def test_msg_body_charged_to_work():
     b = archives._new_budget()
     body = "y" * 300
@@ -182,6 +187,7 @@ def test_msg_body_charged_to_work():
     assert b.work >= 300, b.work
 
 
+@pytest.mark.needs_msg
 def test_main_body_cap_param():
     m = msg_reader.open_msg(msg("S", "z" * 500))
     with pytest.raises(msg_reader.MsgTooLarge):
@@ -190,12 +196,14 @@ def test_main_body_cap_param():
 
 
 # ---- 7: MSG stubs count as members ----
+@pytest.mark.needs_msg
 def test_msg_bodyless_stub_counts_as_member():
     b = archives._new_budget()
     nodes = archives.extract_email_to_structure(msg("S", None), _budget=b)
     assert nodes and b.members == 1, (b.members, _names(nodes))
 
 
+@pytest.mark.needs_msg
 def test_msg_too_large_body_stub_counts_as_member(monkeypatch):
     monkeypatch.setattr(msg_reader, "MAX_BODY_BYTES", 100)
     b = archives._new_budget()

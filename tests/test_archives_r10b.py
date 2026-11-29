@@ -65,14 +65,37 @@ def test_unexpected_zipfile_internal_errors_become_value_error(monkeypatch, exc)
         archives.extract_zip_to_structure(_zip([("a.pdf", create_valid_pdf())]))
 
 
-# --- 2: keyword-only ------------------------------------------------------------------------------------------------
+# --- 2: convert_member positional, everything else keyword-only ------------------------------------------------------
 @pytest.mark.parametrize("fn", [archives.extract_zip_to_structure, archives.extract_tar_to_structure,
                                 archives.extract_email_to_structure])
-def test_everything_after_the_input_is_keyword_only(fn):
+def test_only_convert_member_may_be_positional(fn):
     params = list(inspect.signature(fn).parameters.values())
-    assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in params[1:])
+    assert params[1].name == "convert_member"
+    assert params[1].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in params[2:])
     with pytest.raises(TypeError):
-        fn(b"", lambda c, n: c)
+        fn(b"", lambda c, n: c, 0)  # a third positional (private _depth) stays impossible
+
+
+_EML = (b"From: a@b.c\r\nTo: d@e.f\r\nSubject: s\r\nMIME-Version: 1.0\r\n"
+        b"Content-Type: multipart/mixed; boundary=XX\r\n\r\n--XX\r\nContent-Type: text/plain\r\n\r\nhi\r\n"
+        b"--XX\r\nContent-Type: image/png\r\nContent-Disposition: attachment; filename=\"a.png\"\r\n"
+        b"Content-Transfer-Encoding: base64\r\n\r\neA==\r\n--XX--\r\n")
+
+
+@pytest.mark.parametrize("fn,data", [
+    (archives.extract_zip_to_structure, _zip([("a.png", b"x")])),
+    (archives.extract_tar_to_structure, _tar([("a.png", b"x")])),
+    (archives.extract_email_to_structure, _EML),
+])
+def test_positional_convert_member_is_called(fn, data):
+    seen = []
+
+    def conv(content, name):
+        seen.append(name)
+        return create_valid_pdf()
+    fn(data, conv)
+    assert "a.png" in seen
 
 
 def test_convert_member_keyword_still_applies():
@@ -160,6 +183,7 @@ def _big_rtf_msg():
     return msg("S", None, rtf=lzfu_compressed(b"{\\rtf1 " + b"a" * 2000 + b"}"))
 
 
+@pytest.mark.needs_msg
 def test_oversized_rtf_is_decoded_once_across_accessors(monkeypatch):
     monkeypatch.setattr(msg_reader, "MAX_RTF_OUTPUT_BYTES", 1000)
     calls = []
@@ -174,6 +198,7 @@ def test_oversized_rtf_is_decoded_once_across_accessors(monkeypatch):
     assert len(calls) == 1
 
 
+@pytest.mark.needs_msg
 def test_oversized_rtf_is_charged_once_and_stubbed_as_too_large(monkeypatch):
     monkeypatch.setattr(msg_reader, "MAX_RTF_OUTPUT_BYTES", 1000)
     charges = []

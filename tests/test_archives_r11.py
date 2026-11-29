@@ -179,12 +179,14 @@ def _msg_with_mime(name, data, mime):
     return cfb(tree)
 
 
+@pytest.mark.needs_msg
 def test_msg_attachment_without_extension_uses_mime_tag():
     res = archives.extract_email_to_structure(_msg_with_mime("Rechnung", PDF, "application/pdf"))
     assert "Rechnung.pdf" in _names(res)
     assert not any("nicht importierbar" in n for n in _names(res))
 
 
+@pytest.mark.needs_msg
 def test_msg_attachment_unknown_ext_with_zip_mime_is_expanded():
     z = _zip([("in.pdf", PDF)])
     res = archives.extract_email_to_structure(_msg_with_mime("x.dat", z, "application/zip"))
@@ -275,6 +277,7 @@ def test_bytes_subclass_with_dunder_bytes_hits_the_cap(monkeypatch):
 
 
 # --- G: msg_reader caches and RTF overflow --------------------------------------------------------------------------
+@pytest.mark.needs_msg
 def test_main_body_cap_is_enforced_after_caching():
     m = msg_reader.open_msg(msg("S", "x" * 5000))
     assert m.main_body(cap=None)
@@ -283,6 +286,7 @@ def test_main_body_cap_is_enforced_after_caching():
     assert m.main_body(cap=None)[1]
 
 
+@pytest.mark.needs_msg
 def test_rtf_overflow_not_set_by_compressed_size_check(monkeypatch):
     monkeypatch.setattr(msg_reader, "MAX_RTF_BYTES", 10)
     m = msg_reader.open_msg(msg("S", None, rtf=lzfu_compressed(b"{\\rtf1 " + b"a" * 2000 + b"}")))
@@ -291,6 +295,7 @@ def test_rtf_overflow_not_set_by_compressed_size_check(monkeypatch):
     assert m.rtf_overflow() == 0
 
 
+@pytest.mark.needs_msg
 def test_rtf_overflow_charges_what_was_decoded(monkeypatch):
     monkeypatch.setattr(msg_reader, "MAX_RTF_OUTPUT_BYTES", 1000)
     rtf = lzfu_compressed(b"{\\rtf1 " + b"ab" * 3000 + b"}")

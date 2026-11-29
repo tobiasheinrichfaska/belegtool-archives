@@ -26,6 +26,37 @@ def fake_host_convert(content: bytes, name: str) -> io.BytesIO:
     return io.BytesIO(create_valid_pdf(1))
 
 
+def _msg_extras_available() -> bool:
+    """The .msg tests build fixtures with olefile-readable data and compressed_rtf (optional extras)."""
+    try:
+        import compressed_rtf  # noqa: F401
+        import olefile  # noqa: F401
+        from belegtool_archives import msg_reader
+    except Exception:
+        return False
+    return bool(msg_reader.AVAILABLE)
+
+
+# Modules that need the extras as a whole; elsewhere the marker is applied per test.
+_NEEDS_MSG_MODULES = {"test_msg_parity", "test_msg_reader", "test_msg_reader_fixes"}
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "needs_msg: needs the optional extras olefile + compressed-rtf (skipped without)")
+
+
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        if item.module.__name__ in _NEEDS_MSG_MODULES:
+            item.add_marker(pytest.mark.needs_msg)
+    if _msg_extras_available():
+        return
+    skip = pytest.mark.skip(reason="optional extras olefile/compressed-rtf not installed")
+    for item in items:
+        if item.get_closest_marker("needs_msg"):
+            item.add_marker(skip)
+
+
 @pytest.fixture(autouse=True)
 def _host_converter(monkeypatch, request):
     if request.module.__name__ == "test_convert_injection":

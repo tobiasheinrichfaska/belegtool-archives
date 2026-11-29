@@ -124,6 +124,7 @@ def _msg_bytes():
     return b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 512      # CFB signature: routed to the .msg branch
 
 
+@pytest.mark.needs_msg
 def test_msg_html_body_and_attachment():
     struct = archives.extract_email_to_structure(
         msg("Rechnung", "x", html="<h1>Rechnung</h1>", attachments=[("beleg.pdf", create_valid_pdf(pages=1))]))
@@ -132,6 +133,7 @@ def test_msg_html_body_and_attachment():
     assert any(n == "beleg.pdf" for n in names)
 
 
+@pytest.mark.needs_msg
 def test_msg_body_fallback_and_text():
     # No html stream → the plain text body is turned into minimal html (that is what the extract-msg based
     # importer delivered too: the old ".txt" branch of this test was unreachable with real files).
@@ -146,11 +148,13 @@ def test_msg_body_fallback_and_text():
     assert b"Rechnungstext" in seen[0][1]
 
 
+@pytest.mark.needs_msg
 def test_msg_no_body_marks_not_importable():
     struct = archives.extract_email_to_structure(msg("Rechnung", None))
     assert any("nicht importierbar" in e.get("name", "") for e in struct)
 
 
+@pytest.mark.needs_msg
 def test_msg_attachment_read_error_becomes_folder(monkeypatch):
     def unreadable(self, cap=None):
         raise OSError("attachment unreadable")

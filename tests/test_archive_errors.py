@@ -90,6 +90,7 @@ def test_mail_body_respects_the_member_cap(monkeypatch):
     assert any("Limit überschritten" in n for n in names), names
 
 
+@pytest.mark.needs_msg
 def test_cfb_msg_with_from_marker_routes_to_the_msg_parser():
     # A real CFB .msg whose HTML body contains an eml-looking marker (<b>From:</b> in an English Outlook
     # reply): the raw bytes hold b"From:", yet it must go to the .msg reader and keep its attachment.

@@ -100,6 +100,7 @@ def _zip(payload=b"hello" * 20) -> bytes:
     return buf.getvalue()
 
 
+@pytest.mark.needs_msg
 def test_e2_msg_and_eml_nested_zip_behave_identically(monkeypatch):
     z = _zip()
     cap = len(z) + 150 + 2 * 226  # + the 226-byte PDF the fake converter returns for body and inner.txt (converter output is charged since r11)

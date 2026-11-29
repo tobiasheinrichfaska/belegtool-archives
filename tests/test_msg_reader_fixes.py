@@ -5,9 +5,10 @@ chain silently returning a short stream (E), and unbounded RTF decompression (F)
 import random
 import struct
 
-import compressed_rtf
-import olefile
 import pytest
+
+compressed_rtf = pytest.importorskip("compressed_rtf")
+olefile = pytest.importorskip("olefile")
 
 from belegtool_archives import archives, msg_reader
 from helpers import create_valid_pdf

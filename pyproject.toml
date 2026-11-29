@@ -11,6 +11,19 @@ requires-python = ">=3.10"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE", "COPYING"]
 dependencies = []
+classifiers = [
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+    "Topic :: Software Development :: Libraries",
+]
+
+[project.urls]
+Homepage = "https://github.com/tobiasheinrichfaska/belegtool-archives"
+Issues = "https://github.com/tobiasheinrichfaska/belegtool-archives/issues"
 
 [project.optional-dependencies]
 # Outlook .msg reader: olefile (BSD-2-Clause) + compressed-rtf (MIT) -- both permissive, see README.

@@ -10,10 +10,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 PKG = Path(__file__).resolve().parent.parent / "belegtool_archives"
 HOST_PACKAGES = {"infra", "core", "version_info", "formats", "services", "host",
                  "universal_importer", "webui", "datev"}
 LIBRARY_FILES = sorted(PKG.glob("*.py"))
+
+# These tests read the source layout (tests/ next to belegtool_archives/archives.py); skip against an installed package.
+source_layout_only = pytest.mark.skipif(
+    not (PKG / "archives.py").is_file(), reason="source layout only (package is not next to tests/)")
 
 
 def _imported_roots(path):
@@ -26,21 +32,25 @@ def _imported_roots(path):
             yield node.module.split(".")[0]
 
 
+@source_layout_only
 def test_library_files_exist():
     assert {p.name for p in LIBRARY_FILES} >= {"__init__.py", "archives.py", "limits.py"}
 
 
+@source_layout_only
 def test_library_has_no_host_imports():
     offenders = {p.name: sorted(set(_imported_roots(p)) & HOST_PACKAGES) for p in LIBRARY_FILES}
     offenders = {k: v for k, v in offenders.items() if v}
     assert not offenders, offenders
 
 
+@source_layout_only
 def test_logger_name():
     src = (PKG / "archives.py").read_text(encoding="utf-8")
     assert 'logging.getLogger("belegtool_archives")' in src
 
 
+@source_layout_only
 def test_import_without_host_packages(tmp_path):
     shutil.copytree(PKG, tmp_path / "belegtool_archives",
                     ignore=shutil.ignore_patterns("__pycache__"))

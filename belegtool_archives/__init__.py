@@ -6,6 +6,8 @@ into a nested structure (``{"name", "content"|"children"}``). No host-applicatio
 Member conversion (image/Office/HTML -> PDF) is injected via ``convert_member``.
 """
 
+import logging
+
 from .archives import (
     ConvertMember,
     extract_email_to_structure,
@@ -13,6 +15,9 @@ from .archives import (
     extract_zip_to_structure,
 )
 from .limits import BOMB_CAP_BYTES, BOMB_CAP_ENTRIES, unsupported_zip_member
+
+# Library etiquette: a host without logging config must not see the stderr "last resort" output.
+logging.getLogger("belegtool_archives").addHandler(logging.NullHandler())
 
 __all__ = [
     "ConvertMember",
