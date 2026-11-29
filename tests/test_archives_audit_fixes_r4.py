@@ -126,7 +126,7 @@ def _rand(n):
 
 @pytest.mark.parametrize("kind", ["zip", "tar"])
 def test_z1_nested_zip_member_not_charged_twice(monkeypatch, kind):
-    monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 100_000)
+    monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 130_000)
     inner = _zip({"m.pdf": PDF + _rand(54_000)})
     if kind == "zip":
         out = archives.extract_zip_to_structure(_zip({"inner.zip": inner}))
@@ -143,7 +143,7 @@ def test_z1_nested_zip_member_not_charged_twice(monkeypatch, kind):
 
 
 def test_z1_nested_zip_in_tgz_charged_once(monkeypatch):
-    monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 100_000)
+    monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 130_000)
     import gzip
     inner = _zip({"m.pdf": PDF + _rand(54_000)})
     buf = io.BytesIO()

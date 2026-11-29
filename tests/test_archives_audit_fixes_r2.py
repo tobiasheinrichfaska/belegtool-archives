@@ -167,7 +167,7 @@ def _conv_pdf(content, name):
 
 
 def test_e2_forwarded_mail_with_pdf_not_double_charged(monkeypatch):
-    monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 80000)
+    monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 160000)
     pdf = _pdf(40000)
     inner = EmailMessage()
     inner["Subject"] = "Innen"

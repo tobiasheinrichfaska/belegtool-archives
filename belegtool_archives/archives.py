@@ -137,6 +137,10 @@ class _Budget:
         # Negative n refunds (a failed read settles to what was really inflated).
         self.bytes = max(0, self.bytes + n)
 
+    def refund(self, charged: int) -> None:
+        """Give back what ONE member was charged (never more than that, never below 0)."""
+        self.bytes = max(0, self.bytes - max(0, charged))
+
 
 def _new_budget(convert_member: Optional[ConvertMember] = None) -> "_Budget":
     # Read the module constants at call time so monkeypatched caps take effect.
@@ -186,12 +190,24 @@ def _extract_nested(content: bytes, name: str, depth: int, budget: "_Budget",
     return {"name": name, "children": children}
 
 
+def _extract_nested_refunding(content: bytes, name: str, depth: int, budget: "_Budget",
+                              folder_depth: int, charged: int) -> Dict[str, Any]:
+    """Nested extract of a container member whose bytes (``charged``) are ALREADY charged
+    and stay charged while it runs (container + its parts <= cap). Only when it opened
+    as a real container is that charge given back; a stub / failure keeps it (junk named
+    like a container must not bypass the budget)."""
+    node = _extract_nested(content, name, depth, budget, folder_depth)
+    if node.get("name") == name:  # stubs are renamed "<name> – nicht importierbar ..."
+        budget.refund(charged)
+    return node
+
+
 def _member_result(content: bytes, name: str, depth: int, budget: "_Budget",
-                   folder_depth: int = 0) -> Dict[str, Any]:
+                   folder_depth: int = 0, charged: int = 0) -> Dict[str, Any]:
     """Convert a freshly-read member to a PDF leaf, OR recurse if it is a nested
     container (#12). Conversion failures degrade to a ``_not_importable`` folder."""
     if _is_nestable(name):
-        return _extract_nested(content, name, depth, budget, folder_depth)
+        return _extract_nested_refunding(content, name, depth, budget, folder_depth, charged)
     try:
         data = _convert(budget, content, name)
         if not data.getvalue().strip().startswith(b"%PDF"):
@@ -283,10 +299,7 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 raise ValueError(
                     f"ZIP-Archiv enthält zu viele Einträge ({len(members)} > {budget.max_members})."
                 )
-            # Nestable members are not charged themselves (their own extract charges
-            # their parts), so they stay out of the declared-size pre-check as well.
-            total_uncompressed = sum(info.file_size for info in members
-                                     if not _is_nestable(_split_member_path(info.filename)[1]))
+            total_uncompressed = sum(info.file_size for info in members)
             if total_uncompressed > budget.bytes_remaining:
                 # Declared sizes are forgeable: reject only THIS archive, never drain
                 # the shared budget (that would fail unrelated siblings).
@@ -356,9 +369,7 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                                 f"{_fmt_size(budget.max_bytes)}."
                             )
                         budget.take_bytes(got - reserve)  # settle reservation to actual size
-                        if _is_nestable(base):
-                            # The nested extract charges its own parts; do not charge twice.
-                            budget.take_bytes(-got)
+                        charged = got
                         content = b"".join(chunks)
                 except _ArchiveTooLarge:
                     raise
@@ -366,7 +377,7 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     _insert_by_path(result, folders, _not_importable(base, reason=str(e)))
                     continue
                 _insert_by_path(result, folders, _member_result(
-                    content, base, _depth, budget, _folder_depth + len(folders)))
+                    content, base, _depth, budget, _folder_depth + len(folders), charged))
     except zipfile.BadZipFile as e:
         raise ValueError("Ungültiges ZIP-Archiv") from e
 
@@ -511,10 +522,11 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                         )
 
             # Per-container cheap pre-checks against TAR-Bomben (declared sizes).
-            total_uncompressed = sum(m.size for m in file_members
-                                     if not _is_nestable(_split_member_path(m.name)[1]))
-            # Compressed: members are slices of the already-charged stream.
-            if not compressed and total_uncompressed > budget.bytes_remaining:
+            total_uncompressed = sum(m.size for m in file_members)
+            # Compressed: the inflated stream was charged once and covers members up to
+            # its size (sparse members expand beyond it and are charged for the excess).
+            stream_credit = len(data) if compressed else 0
+            if total_uncompressed > budget.bytes_remaining + stream_credit:
                 raise ValueError(
                     f"TAR-Archiv würde unkomprimiert {_fmt_size(total_uncompressed)} belegen "
                     f"(Limit: {_fmt_size(budget.max_bytes)})."
@@ -529,7 +541,7 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     result.append(_not_importable("Weitere Einträge", reason="Limit überschritten"))
                     break
                 budget.take_member()
-                if not compressed and budget.bytes_remaining <= 0:  # spent budget degrades, never aborts
+                if budget.bytes_remaining + stream_credit <= 0:  # spent budget degrades, never aborts
                     _insert_by_path(result, folders, _not_importable(base, reason="Limit überschritten"))
                     continue
                 try:
@@ -537,24 +549,25 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     if f is None:
                         _insert_by_path(result, folders, _not_importable(base))
                         continue
-                    remaining = len(data) if compressed else budget.bytes_remaining
+                    remaining = budget.bytes_remaining + stream_credit
                     content = f.read(remaining + 1)
-                    if not compressed and len(content) > remaining:
+                    if len(content) > remaining:
                         # Charge what was decoded BEFORE failing (parity with the zip
                         # loop): nested retries must not redo budget-sized work free.
-                        budget.take_bytes(remaining)
+                        budget.take_bytes(max(0, budget.bytes_remaining))
                         raise _ArchiveTooLarge(
                             f"TAR-Archiv überschreitet beim Entpacken das Limit von "
                             f"{_fmt_size(budget.max_bytes)}."
                         )
-                    if not compressed and not _is_nestable(base):
-                        budget.take_bytes(len(content))
-                    elif compressed and _is_nestable(base):
-                        # Part of the already-charged stream; the nested extract charges
-                        # its own parts, so refund the container's bytes.
-                        budget.take_bytes(-len(content))
+                    # Bytes beyond what the inflated stream already paid for are charged
+                    # (every member, nestable or not); a nestable one is refunded only
+                    # after a successful nested extract, and only this charge.
+                    covered = min(len(content), stream_credit)
+                    stream_credit -= covered
+                    charged = len(content) - covered
+                    budget.take_bytes(charged)
                     _insert_by_path(result, folders, _member_result(
-                        content, base, _depth, budget, _folder_depth + len(folders)))
+                        content, base, _depth, budget, _folder_depth + len(folders), charged))
                 except _ArchiveTooLarge:
                     raise
                 except Exception as e:
@@ -588,11 +601,28 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         except Exception:
             return _not_importable(filename)
 
+    def _make_uniq(initial=()):
+        used = set(initial)
+
+        def uniq(name: str) -> str:
+            # Same name twice in one container: 'Bild.png' -> 'Bild (2).png'.
+            if name not in used:
+                used.add(name)
+                return name
+            stem, ext = os.path.splitext(name)
+            i = 2
+            while f"{stem} ({i}){ext}" in used:
+                i += 1
+            name = f"{stem} ({i}){ext}"
+            used.add(name)
+            return name
+        return uniq
+
     def _member_for_attachment(content: bytes, name: str, depth: int = _depth,
-                               folder_depth: int = _folder_depth) -> Dict[str, Any]:
+                               folder_depth: int = _folder_depth, charged: int = 0) -> Dict[str, Any]:
         # #12: a nested container attachment is recursed; otherwise convert to PDF.
         if _is_nestable(name):
-            return _extract_nested(content, name, depth, budget, folder_depth)
+            return _extract_nested_refunding(content, name, depth, budget, folder_depth, charged)
         try:
             return {"name": name, "content": _convert(budget, content, name)}
         except Exception as e:
@@ -603,6 +633,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         """Body + attachments of one Outlook message (the file itself or an embedded message)."""
         out: List[Dict[str, Any]] = []
         base_name = _build_base_name(message.subject, message.date)
+        uniq = _make_uniq()
 
         try:
             body = message.main_body()
@@ -611,7 +642,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             out.append(_not_importable(base_name, reason="zu groß"))
         if body:
             ext, body_bytes = body
-            file_name = f"{base_name}{ext}"
+            file_name = uniq(f"{base_name}{ext}")
             if not budget.can_take_member():  # member cap first (parity with zip/tar)
                 out.append(_not_importable(file_name, reason="Limit überschritten"))
             else:
@@ -631,21 +662,20 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 break
             fname = "Anhang"  # gebunden, bevor att-Zugriffe werfen können
             try:
-                fname = att.name or "Anhang"
+                fname = uniq(att.name or "Anhang")
                 if att.kind == "embedded":
                     out.append(_embedded_message(att, fname, depth, folder_depth))
                 elif att.kind != "data":
                     out.append(_not_importable(fname, reason=att.reason))
                 elif att.size:
                     budget.take_member()
-                    nestable = _is_nestable(fname)
-                    if not nestable and budget.would_exceed(att.size):
+                    if budget.would_exceed(att.size):
                         out.append(_not_importable(fname, reason="zu groß"))
                     else:
                         data_att = att.read(cap=budget.bytes_remaining)
-                        if not nestable:  # a container's own extract charges its parts
-                            budget.take_bytes(len(data_att))
-                        out.append(_member_for_attachment(data_att, fname, depth, folder_depth))
+                        budget.take_bytes(len(data_att))  # nestable too; refunded only after a successful nested extract
+                        out.append(_member_for_attachment(data_att, fname, depth, folder_depth,
+                                                          len(data_att)))
                 else:
                     out.append(_not_importable(fname))
             except Exception as e:
@@ -711,11 +741,12 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             }.get(content_type, ".txt")
             body_content = ""
             if body_part:
+                # Declared charset decoded STRICTLY (get_content() would silently
+                # replace bad bytes); else strict utf-8, else cp1252.
+                raw = body_part.get_payload(decode=True) or b""
                 try:
-                    body_content = body_part.get_content()
-                except (LookupError, UnicodeError):
-                    # Unknown charset (e.g. unknown-8bit): keep the mail, decode leniently.
-                    raw = body_part.get_payload(decode=True) or b""
+                    body_content = raw.decode(body_part.get_content_charset() or "us-ascii")
+                except (LookupError, UnicodeError, TypeError):
                     try:
                         body_content = raw.decode("utf-8")
                     except UnicodeDecodeError:
@@ -750,6 +781,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 "application/zip": ".zip",
                 "message/rfc822": ".eml",
                 "text/plain": ".txt", "text/html": ".html",
+                "text/calendar": ".ics", "text/x-vcard": ".vcf", "text/vcard": ".vcf",
             }
 
             alt_ids = set()  # text leaves of a multipart/alternative: other renderings of the body
@@ -765,20 +797,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 else:
                     yield p
 
-            used_names = {file_name}
-
-            def _uniq(name: str) -> str:
-                # Same name twice in one container: 'Bild.png' -> 'Bild (2).png'.
-                if name not in used_names:
-                    used_names.add(name)
-                    return name
-                stem, ext = os.path.splitext(name)
-                i = 2
-                while f"{stem} ({i}){ext}" in used_names:
-                    i += 1
-                name = f"{stem} ({i}){ext}"
-                used_names.add(name)
-                return name
+            _uniq = _make_uniq({file_name})
 
             def _add_leaf(content, fname: str) -> None:
                 fname = _uniq(fname)
@@ -790,11 +809,10 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 elif budget.would_exceed(len(content)):
                     result.append(_not_importable(fname, reason="zu groß"))
                 else:
-                    # A nestable container's own extract charges its parts; charging
-                    # the container bytes too would double-count them.
-                    if not _is_nestable(fname):
-                        budget.take_bytes(len(content))
-                    result.append(_member_for_attachment(content, fname))
+                    # Charged BEFORE any nested extract (refunded only after it opened
+                    # as a real container), so junk named like a container pays.
+                    budget.take_bytes(len(content))
+                    result.append(_member_for_attachment(content, fname, charged=len(content)))
 
             # Anhänge + eingebettete Bilder
             for part in _leaves(msg):
@@ -833,9 +851,12 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     _add_leaf(part.get_payload(decode=True), fname)
                 elif maintype != "multipart" and not (
                         maintype == "text"
-                        and (id(part) in alt_ids or ctype != content_type)):
+                        and (id(part) in alt_ids
+                             or (ctype in ("text/plain", "text/html", "text/rtf")
+                                 and ctype != content_type))):
                     # No filename, no disposition (e.g. bare application/pdf): never drop silently.
-                    # Nameless text leaves of another type than the body are renderings of it, not attachments.
+                    # Only nameless plain/html/rtf leaves of another type than the body (or any text leaf of
+                    # a multipart/alternative) are renderings of it; calendar/vcard etc. get a stub.
                     ext = _ctype_ext.get(ctype) or (mimetypes.guess_extension(ctype) or "")
                     budget.take_member()
                     result.append(_not_importable(
