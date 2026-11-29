@@ -62,6 +62,11 @@ def _not_importable(name: str, reason: str = "") -> Dict[str, Any]:
 # total of decoded bytes.
 _ARCHIVE_MAX_UNCOMPRESSED_BYTES = BOMB_CAP_BYTES  # 500 MB
 _ARCHIVE_MAX_MEMBERS = BOMB_CAP_ENTRIES
+# NEVER-refunded work limit: total bytes inflated/read anywhere in the tree may reach
+# _ARCHIVE_WORK_FACTOR x the byte cap (refunds of valid nested containers must not let
+# SIBLING containers reuse the byte budget over and over).
+_ARCHIVE_WORK_FACTOR = 4
+_WORK_MSG = "Gesamtmenge entpackter Daten überschreitet das Limit"
 
 # How deep we follow a container nested inside another container (#12). The
 # imported top-level container is depth 0; each level down adds 1. A container
@@ -119,10 +124,33 @@ class _Budget:
         self.max_depth = max_depth
         self.bytes = 0
         self.members = 0
+        # Read lazily from the module (monkeypatchable) at construction, like max_bytes.
+        self.max_work = _ARCHIVE_WORK_FACTOR * max_bytes
+        self.work = 0  # total inflated/read bytes, never refunded
 
     @property
     def bytes_remaining(self) -> int:
         return self.max_bytes - self.bytes
+
+    @property
+    def work_remaining(self) -> int:
+        return self.max_work - self.work
+
+    @property
+    def read_room(self) -> int:
+        """Cap for ONE read: the smaller of the byte budget and the work budget."""
+        return min(self.bytes_remaining, self.work_remaining)
+
+    @property
+    def work_bound(self) -> bool:
+        """True when the work limit (not the byte budget) is the binding one."""
+        return self.work_remaining < self.bytes_remaining
+
+    def take_work(self, n: int) -> None:
+        self.work += max(0, n)
+
+    def fits(self, n: int) -> bool:
+        return not self.would_exceed(n) and self.work + n <= self.max_work
 
     def can_take_member(self) -> bool:
         return self.members < self.max_members
@@ -300,9 +328,11 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     f"ZIP-Archiv enthält zu viele Einträge ({len(members)} > {budget.max_members})."
                 )
             total_uncompressed = sum(info.file_size for info in members)
-            if total_uncompressed > budget.bytes_remaining:
+            if total_uncompressed > budget.read_room:
                 # Declared sizes are forgeable: reject only THIS archive, never drain
                 # the shared budget (that would fail unrelated siblings).
+                if budget.work_bound:
+                    raise ValueError(f"ZIP-Archiv: {_WORK_MSG} ({_fmt_size(budget.max_work)}).")
                 raise ValueError(
                     f"ZIP-Archiv würde unkomprimiert {_fmt_size(total_uncompressed)} belegen "
                     f"(Limit: {_fmt_size(budget.max_bytes)})."
@@ -324,7 +354,7 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 # Budget already spent (e.g. an earlier nested container overflowed and
                 # was charged): degrade THIS member visibly — reading on would raise
                 # _ArchiveTooLarge at the top level and abort the whole import.
-                if budget.bytes_remaining <= 0:
+                if budget.read_room <= 0:
                     _insert_by_path(result, folders, _not_importable(base, reason="Limit überschritten"))
                     continue
                 # bzip2/LZMA members decompress UNBOUNDED before any read cap applies
@@ -340,7 +370,8 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     # legal in a zip, and zf.open(name) resolves every read to the LAST such
                     # entry (earlier duplicates would import the wrong bytes).
                     with zf.open(info) as f:
-                        remaining = budget.bytes_remaining
+                        remaining = budget.read_room
+                        work_bound = budget.work_bound
                         # Reserve BEFORE decoding: a member that fails mid-stream (bad CRC /
                         # zlib error) must still count what it inflated, else nested zips of
                         # corrupt members inflate far beyond the cap for free.
@@ -349,12 +380,15 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                         got = 0
                         chunks = []
                         try:
-                            while got <= remaining:
-                                chunk = f.read(min(1 << 16, remaining + 1 - got))
-                                if not chunk:
-                                    break
-                                chunks.append(chunk)
-                                got += len(chunk)
+                            try:
+                                while got <= remaining:
+                                    chunk = f.read(min(1 << 16, remaining + 1 - got))
+                                    if not chunk:
+                                        break
+                                    chunks.append(chunk)
+                                    got += len(chunk)
+                            finally:
+                                budget.take_work(got)  # never refunded, failed reads included
                         except BaseException as exc:
                             # A CRC failure (BadZipFile) is detected only AFTER the whole
                             # member was inflated: keep the reservation. Any other failure
@@ -363,6 +397,11 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                                 budget.take_bytes(got - reserve)
                             raise
                         if got > remaining:
+                            chunks = None
+                            if work_bound:
+                                budget.take_bytes(-reserve)  # do not drain the byte budget
+                                raise _ArchiveTooLarge(
+                                    f"ZIP-Archiv: {_WORK_MSG} ({_fmt_size(budget.max_work)}).")
                             budget.take_bytes(remaining - reserve)
                             raise _ArchiveTooLarge(
                                 f"ZIP-Archiv überschreitet beim Entpacken das Limit von "
@@ -371,13 +410,16 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                         budget.take_bytes(got - reserve)  # settle reservation to actual size
                         charged = got
                         content = b"".join(chunks)
+                        chunks = None  # drop the pieces before the next member is read
                 except _ArchiveTooLarge:
                     raise
                 except Exception as e:
                     _insert_by_path(result, folders, _not_importable(base, reason=str(e)))
                     continue
-                _insert_by_path(result, folders, _member_result(
-                    content, base, _depth, budget, _folder_depth + len(folders), charged))
+                node = _member_result(
+                    content, base, _depth, budget, _folder_depth + len(folders), charged)
+                content = None  # a refunded container must not stay alive
+                _insert_by_path(result, folders, node)
     except zipfile.BadZipFile as e:
         raise ValueError("Ungültiges ZIP-Archiv") from e
 
@@ -444,7 +486,8 @@ def _inflate_tar_stream(data: bytes, budget: "_Budget"):
     make = _tar_decompressor_factory(data[:10])
     if make is None:
         return data, False
-    limit = budget.bytes_remaining
+    limit = budget.read_room
+    work_bound = budget.work_bound
     out = bytearray()
     buf = data
     while True:
@@ -455,16 +498,23 @@ def _inflate_tar_stream(data: bytes, budget: "_Budget"):
             raise
         except Exception as e:
             # Charge the work already done before failing (else N corrupt .tgz inflate for free).
-            budget.take_bytes(min(len(out) + len(getattr(e, "partial", b"")), limit))
+            done = min(len(out) + len(getattr(e, "partial", b"")), limit)
+            budget.take_bytes(done)
+            budget.take_work(done)
             raise ValueError("Ungültiges TAR-Archiv") from e
         out += part
         if len(out) > limit:
-            budget.take_bytes(limit)  # charge the inflation work before failing
+            # Overflow: the inflation work counts, but must not fill the BYTE budget
+            # (later tiny valid members would degrade); only the work counter pays.
+            budget.take_work(len(out))
+            if work_bound:
+                raise _ArchiveTooLarge(f"TAR-Archiv: {_WORK_MSG} ({_fmt_size(budget.max_work)}).")
             raise _ArchiveTooLarge(
                 f"TAR-Archiv überschreitet beim Entpacken das Limit von "
                 f"{_fmt_size(budget.max_bytes)}.")
         if truncated:
             budget.take_bytes(len(out))
+            budget.take_work(len(out))
             raise ValueError("Ungültiges TAR-Archiv (unvollständig komprimiert)")
         buf = dec.unused_data
         if not buf or _tar_decompressor_factory(buf[:10]) is None:
@@ -472,6 +522,7 @@ def _inflate_tar_stream(data: bytes, budget: "_Budget"):
     # Success: charge the inflated stream once (nested tgz with zero padding must
     # not inflate beyond the cap for free); members are then not charged again.
     budget.take_bytes(len(out))
+    budget.take_work(len(out))
     return bytes(out), True
 
 
@@ -526,7 +577,9 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             # Compressed: the inflated stream was charged once and covers members up to
             # its size (sparse members expand beyond it and are charged for the excess).
             stream_credit = len(data) if compressed else 0
-            if total_uncompressed > budget.bytes_remaining + stream_credit:
+            if total_uncompressed > budget.read_room + stream_credit:
+                if budget.work_bound:
+                    raise ValueError(f"TAR-Archiv: {_WORK_MSG} ({_fmt_size(budget.max_work)}).")
                 raise ValueError(
                     f"TAR-Archiv würde unkomprimiert {_fmt_size(total_uncompressed)} belegen "
                     f"(Limit: {_fmt_size(budget.max_bytes)})."
@@ -541,7 +594,7 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     result.append(_not_importable("Weitere Einträge", reason="Limit überschritten"))
                     break
                 budget.take_member()
-                if budget.bytes_remaining + stream_credit <= 0:  # spent budget degrades, never aborts
+                if budget.read_room + stream_credit <= 0:  # spent budget degrades, never aborts
                     _insert_by_path(result, folders, _not_importable(base, reason="Limit überschritten"))
                     continue
                 try:
@@ -549,11 +602,16 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     if f is None:
                         _insert_by_path(result, folders, _not_importable(base))
                         continue
-                    remaining = budget.bytes_remaining + stream_credit
+                    remaining = budget.read_room + stream_credit
+                    work_bound = budget.work_bound
                     content = f.read(remaining + 1)
                     if len(content) > remaining:
                         # Charge what was decoded BEFORE failing (parity with the zip
                         # loop): nested retries must not redo budget-sized work free.
+                        budget.take_work(max(0, len(content) - stream_credit))
+                        if work_bound:
+                            raise _ArchiveTooLarge(
+                                f"TAR-Archiv: {_WORK_MSG} ({_fmt_size(budget.max_work)}).")
                         budget.take_bytes(max(0, budget.bytes_remaining))
                         raise _ArchiveTooLarge(
                             f"TAR-Archiv überschreitet beim Entpacken das Limit von "
@@ -566,8 +624,11 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     stream_credit -= covered
                     charged = len(content) - covered
                     budget.take_bytes(charged)
-                    _insert_by_path(result, folders, _member_result(
-                        content, base, _depth, budget, _folder_depth + len(folders), charged))
+                    budget.take_work(charged)  # covered part was counted with the stream
+                    node = _member_result(
+                        content, base, _depth, budget, _folder_depth + len(folders), charged)
+                    content = None
+                    _insert_by_path(result, folders, node)
                 except _ArchiveTooLarge:
                     raise
                 except Exception as e:
@@ -660,19 +721,20 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             if not budget.can_take_member():
                 out.append(_not_importable("Weitere Anhänge", reason="Limit überschritten"))
                 break
+            budget.take_member()  # every attachment node counts, stubs included
             fname = "Anhang"  # gebunden, bevor att-Zugriffe werfen können
             try:
                 fname = uniq(att.name or "Anhang")
                 if att.kind == "embedded":
-                    out.append(_embedded_message(att, fname, depth, folder_depth))
+                    out.append(_embedded_message(att, fname, depth, folder_depth, uniq))
                 elif att.kind != "data":
                     out.append(_not_importable(fname, reason=att.reason))
                 elif att.size:
-                    budget.take_member()
-                    if budget.would_exceed(att.size):
+                    if not budget.fits(att.size):
                         out.append(_not_importable(fname, reason="zu groß"))
                     else:
-                        data_att = att.read(cap=budget.bytes_remaining)
+                        data_att = att.read(cap=budget.read_room)
+                        budget.take_work(len(data_att))
                         budget.take_bytes(len(data_att))  # nestable too; refunded only after a successful nested extract
                         out.append(_member_for_attachment(data_att, fname, depth, folder_depth,
                                                           len(data_att)))
@@ -683,12 +745,11 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 out.append(_not_importable(fname if fname else "Anhang"))
         return out
 
-    def _embedded_message(att, fname: str, depth: int, folder_depth: int) -> Dict[str, Any]:
+    def _embedded_message(att, fname: str, depth: int, folder_depth: int, uniq) -> Dict[str, Any]:
         """An attached Outlook message is recursed into a folder of ITS body + attachments (extract-msg
         degraded it to "nicht importierbar"); same depth/budget rules as every nested container."""
-        budget.take_member()
         if not _is_nestable(fname):
-            fname = (att.display_name or fname) + ".msg"
+            fname = uniq((att.display_name or fname) + ".msg")
         if depth + 1 > budget.max_depth or folder_depth + 1 >= _MAX_TOTAL_FOLDER_DEPTH:
             return _not_importable(fname, reason="zu tief verschachtelt")
         try:
@@ -791,7 +852,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 # must not be flattened into the top level.
                 if p.get_content_maintype() == "multipart":
                     for sub in p.iter_parts():
-                        if p.get_content_subtype() == "alternative":
+                        if (p.get_content_subtype() == "alternative"
+                                and sub.get_content_type() in ("text/plain", "text/html", "text/rtf")):
                             alt_ids.add(id(sub))
                         yield from _leaves(sub)
                 else:
@@ -806,9 +868,10 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     result.append(_not_importable(fname, reason="leer"))
                 # Refuse before converting: an oversized part must not push the
                 # running total past the cap (mirrors the zip/tar early-abort).
-                elif budget.would_exceed(len(content)):
+                elif not budget.fits(len(content)):
                     result.append(_not_importable(fname, reason="zu groß"))
                 else:
+                    budget.take_work(len(content))
                     # Charged BEFORE any nested extract (refunded only after it opened
                     # as a real container), so junk named like a container pays.
                     budget.take_bytes(len(content))
