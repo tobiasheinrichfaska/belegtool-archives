@@ -152,7 +152,9 @@ def test_members_after_an_overflowed_nested_zip_degrade_instead_of_aborting(monk
     blob = _overflow_outer("danach.txt", b"kleiner Text danach")
     names = [n["name"] for n in _walk(archives.extract_zip_to_structure(blob))]
     assert any("innen.zip – nicht importierbar" in n for n in names), names
-    assert any(n.startswith("danach.txt – nicht importierbar (Limit überschritten") for n in names), \
+    # Round 2: the rejected nested zip no longer drains the budget, so the sibling
+    # is processed normally (still present, import not aborted).
+    assert any(n.startswith("danach.txt") for n in names), \
         f"Folge-Eintrag bricht den Import ab oder fehlt: {names}"
 
 
@@ -164,7 +166,9 @@ def test_overflow_charges_the_shared_budget(monkeypatch):
     inner = _zip_with_method({"klein.bin": b"\x00" * 1024}, zipfile.ZIP_DEFLATED)
     blob = _overflow_outer("b.zip", inner)
     names = [n["name"] for n in _walk(archives.extract_zip_to_structure(blob))]
-    assert any(n.startswith("b.zip – nicht importierbar (Limit überschritten") for n in names), names
+    # Round 2: a rejected nested zip must NOT drain the shared budget (forged sizes
+    # would fail unrelated siblings): the small second zip is decoded normally.
+    assert "klein.bin" in names and not any(n.startswith("b.zip – nicht importierbar") for n in names), names
 
 
 def test_tar_stream_inflation_is_charged_and_bounded_by_the_remaining_budget(monkeypatch):
