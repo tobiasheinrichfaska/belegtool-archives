@@ -356,3 +356,44 @@ def test_existing_codepage_mappings_unchanged():
 def test_unknown_codepage_id_uses_given_fallback(fallback):
     assert codepages.codec_for(99999, fallback=fallback) == fallback
     assert codepages.codec_for(99998, fallback=fallback) == fallback
+
+
+# --- I: the property streams of messages are capped at MAX_PROPS_BYTES and parsed at most MAX_PROPS_RECORDS ----------
+
+def test_root_props_stream_above_max_props_bytes_is_refused(monkeypatch):
+    monkeypatch.setattr(msg_reader, "MAX_PROPS_BYTES", 1000)        # scaled down; MAX_BODY_BYTES stays 64 MB
+    tree = message_tree("R", "Text")
+    tree["__properties_version1.0"] = bytes(32 + 2000)
+    with pytest.raises(msg_reader.MsgTooLarge):
+        msg_reader.open_msg(cfb(tree))
+
+
+def test_embedded_props_stream_above_max_props_bytes_is_not_importable_and_root_survives(monkeypatch):
+    monkeypatch.setattr(msg_reader, "MAX_PROPS_BYTES", 1000)
+    inner = message_tree("E", "Inner", header=24)
+    inner["__properties_version1.0"] = bytes(24 + 2000)
+    data = cfb(message_tree("R", "Text", [{"name": "inner.msg", "embedded": inner}]))
+    att = next(msg_reader.open_msg(data).attachments())
+    assert att.kind == "embedded"
+    with pytest.raises(msg_reader.MsgTooLarge):
+        att.message()
+    shape, _ = run(data)                                            # root message still imported
+    assert shape[0] == ("R.html", False)
+    assert shape[1][0].startswith("inner.msg – nicht importierbar") and "Stream größer" in shape[1][0]
+
+
+def test_attachment_props_keep_their_own_one_mib_cap(monkeypatch):
+    monkeypatch.setattr(msg_reader, "MAX_PROPS_BYTES", 1000)        # must not apply to attachment props
+    payload = b"small"
+    tree = message_tree("R", "Text", [("a.bin", payload)])
+    tree[ATT0]["__properties_version1.0"] = b"\0" * 8 + bytes(2000)
+    att = next(msg_reader.open_msg(cfb(tree)).attachments())
+    assert att.kind == "data" and att.read() == payload
+
+
+def test_props_parsing_stops_at_max_props_records(monkeypatch):
+    monkeypatch.setattr(msg_reader, "MAX_PROPS_RECORDS", 5)         # scaled down from 100_000
+    stream = b"\0" * 8 + b"".join(struct.pack("<IIQ", (0x3000 + i) << 16 | 0x0003, 6, i) for i in range(10))
+    props = msg_reader._parse_props(stream, 8)
+    assert len(props) == 5
+    assert props[(0x3000, 0x0003)] == struct.pack("<Q", 0)[:8] and (0x3009, 0x0003) not in props

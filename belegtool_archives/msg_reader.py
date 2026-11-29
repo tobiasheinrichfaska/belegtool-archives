@@ -33,6 +33,10 @@ from . import codepages, rtf_deencap
 #: Largest single stream the reader loads without being told otherwise (bodies; the importer passes the
 #: remaining byte budget for attachments).
 MAX_BODY_BYTES = 64 * 1024 * 1024
+#: Largest ``__properties_version1.0`` stream of a root or embedded message (real ones are a few KB).
+MAX_PROPS_BYTES = 4 * 1024 * 1024
+#: Most property records read from one message stream; further records are ignored.
+MAX_PROPS_RECORDS = 100_000
 #: Compressed RTF may inflate ~8x; bound its (compressed) input so the output stays far below the bomb cap.
 MAX_RTF_BYTES = 32 * 1024 * 1024
 #: Largest RTF the decompressor produces. Enforced WHILE decoding, so a lying ``raw_size`` header cannot bypass it.
@@ -131,7 +135,9 @@ def _parse_props(stream: Optional[bytes], header: int) -> dict:
     props = {}
     if not stream:
         return props
-    for off in range(header, len(stream) - 15, 16):
+    for n, off in enumerate(range(header, len(stream) - 15, 16)):
+        if n >= MAX_PROPS_RECORDS:
+            break
         tag, _flags, value = struct.unpack_from("<II8s", stream, off)
         props[(tag >> 16, tag & 0xFFFF)] = value
     return props
@@ -208,7 +214,7 @@ class MsgMessage:
         self._depth = 0 if parent is None else parent._depth + 1
         self._cache = {}
         header = 32 if parent is None else 24
-        self._props = _parse_props(self._stream_path(prefix + ["__properties_version1.0"], cap=MAX_BODY_BYTES), header)
+        self._props = _parse_props(self._stream_path(prefix + ["__properties_version1.0"], cap=MAX_PROPS_BYTES), header)
         if not self._props and not ole.exists(prefix + ["__properties_version1.0"]):
             raise MsgError("keine Nachrichten-Eigenschaften (kein Outlook-.msg)")
 
