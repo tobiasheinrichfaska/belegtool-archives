@@ -984,23 +984,32 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
     return result
 
 
-# One header group (a 'Name: value' line plus its folded continuation lines) may span at most this many bytes.
-# Real headers are a few hundred bytes; the stdlib header parser is quadratic in the size of a group
-# (parameter lists, folded values, whitespace-only continuation lines), however the group is folded.
-_EML_MAX_HEADER_GROUP = 64 * 1024
+# One header group (a 'Name: value' line plus its folded continuation lines). The stdlib header parser is quadratic in
+# the size of a group (parameter lists, folded values, whitespace-only continuation lines), however the group is
+# folded, but only for the fields our code parses structurally (names below). Address lists (To/Cc/From) and
+# References are never parsed by us: they only get a sanity bound.
+_EML_MAX_HEADER_GROUP = 64 * 1024           # parsed fields: content-*, mime-version, subject, date, message-id
+_EML_MAX_OTHER_HEADER_GROUP = 1024 * 1024   # every other field
+_EML_PARSED_PREFIXES = (b"content-", b"mime-version", b"subject", b"date", b"message-id")
 # stdlib header start (field name = printable ASCII without ':'; anchored at a line start), then the rest of the line
 # and every following line that starts with space/tab. Linear: the group is consumed once, no nested backtracking.
 _RE_HEADER_GROUP = re.compile(
-    rb"(?<![^\r\n])[\041-\071\073-\176]+:[^\r\n]*(?:(?:\r\n|\n|\r)[ \t][^\r\n]*)*")
+    rb"(?<![^\r\n])([\041-\071\073-\176]+):[^\r\n]*(?:(?:\r\n|\n|\r)[ \t][^\r\n]*)*")
 
 
 def _scan_eml_bytes(data: bytes) -> None:
-    """O(n) raw-bytes pre-scan before the stdlib header parser. Raises ValueError when any header group is
-    longer than ``_EML_MAX_HEADER_GROUP``; normal mails (long base64 bodies, long To: lists, pretty-printed
-    7bit/8bit bodies, many short lines) pass."""
+    """O(n) raw-bytes pre-scan before the stdlib header parser. Raises ValueError when a header group is longer
+    than its limit: ``_EML_MAX_HEADER_GROUP`` for fields we parse structurally, ``_EML_MAX_OTHER_HEADER_GROUP`` for
+    all others; normal mails (long base64 bodies, long To:/References: lists, pretty-printed 7bit/8bit bodies,
+    many short lines) pass."""
     for m in _RE_HEADER_GROUP.finditer(data):
-        if m.end() - m.start() > _EML_MAX_HEADER_GROUP:
-            raise ValueError(f"E-Mail enthält einen zu langen Kopfzeilenblock (> {_EML_MAX_HEADER_GROUP // 1024} KiB)")
+        size = m.end() - m.start()
+        if size <= _EML_MAX_HEADER_GROUP:
+            continue
+        limit = (_EML_MAX_HEADER_GROUP if m.group(1).lower().startswith(_EML_PARSED_PREFIXES)
+                 else _EML_MAX_OTHER_HEADER_GROUP)
+        if size > limit:
+            raise ValueError(f"E-Mail enthält einen zu langen Kopfzeilenblock (> {limit // 1024} KiB)")
 
 
 def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
@@ -1220,6 +1229,12 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
                 else:
                     yield p
 
+            def _is_cal_file(p):
+                return (p.get_content_type() in ("text/calendar", "application/ics")
+                        and bool(p.get_filename() or "attachment" in (p.get("Content-Disposition") or "").lower()))
+
+            has_cal_file = None  # lazily: does the mail carry the invite as a real attachment?
+
             _uniq = _make_uniq({file_name} if body_part is not None else ())
 
             def _decoded(part):
@@ -1301,6 +1316,11 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
                     # Nameless text leaf (calendar/vcard ...): only plain/html/rtf of another type than the
                     # body (or any text leaf of a multipart/alternative) are renderings of it; the rest
                     # gets a stub.
+                    if ctype == "text/calendar":
+                        if has_cal_file is None:
+                            has_cal_file = any(_is_cal_file(q) for q in _leaves(msg))
+                        if has_cal_file:
+                            continue  # the invite is also attached as a real file: no phantom stub
                     budget.take_member()
                     why_nameless = ("Kalendereintrag" if ctype == "text/calendar"
                                     else "Kontakt (vCard)" if ctype in ("text/vcard", "text/x-vcard")

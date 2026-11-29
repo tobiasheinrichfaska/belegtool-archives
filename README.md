@@ -134,13 +134,17 @@ For hosts that inject `convert_member`:
 top-level `.eml` raises `ValueError`, and a nested one becomes a stub carrying that message.
 
 - more than 20 times the member limit (10 000) lines that start with `--` (MIME boundaries);
-- a header group longer than 64 KiB. A header group is a line that starts like a header field (`Name:`) plus all following lines that
-  start with a space or tab, however the value is folded. Body text is only affected when a line there looks like a header field and is
-  longer than 64 KiB together with its continuation lines (for example a minified 190 KB line that starts with `Note:`). Long pretty-printed
-  bodies and CSV bodies with many short lines pass.
+- a header group longer than its limit. A header group is a line that starts like a header field (`Name:`) plus all following lines that
+  start with a space or tab, however the value is folded. The limit depends on the field name: 64 KiB for the fields the importer parses
+  itself (names starting with `Content-`, plus `MIME-Version`, `Subject`, `Date`, `Message-ID`), 1 MiB for every other field (long
+  `To:`/`Cc:` lists, `References:`, `X-` headers). Body text is only affected when a line there looks like a header field and is longer
+  than its limit together with its continuation lines (for example a minified 190 KB line that starts with `Note:` is judged by the
+  1 MiB rule). Long pretty-printed bodies and CSV bodies with many short lines pass.
 
 **Other notes:**
 
+- A nameless inline calendar part (`text/calendar`) gets a "not importable" stub only when the mail carries no other calendar part
+  (`text/calendar` or `application/ics`) with a file name or attachment disposition; otherwise the attached copy is the import.
 - Attachments are read from MSG only up to the remaining budget. An attachment whose properties cannot be read is kept as data when its
   data stream is readable.
 - Tar: data after the first end-of-archive marker (a second tar appended, a tar + NUL block + tar) is not parsed. It shows up as the stub
