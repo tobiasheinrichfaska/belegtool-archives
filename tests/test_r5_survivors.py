@@ -208,8 +208,8 @@ def test_a_named_text_body_without_disposition_is_not_imported_twice():
 
 
 def test_the_first_content_type_header_decides_the_repair():
-    data = eml('multipart/mixed; boundary="B" charset=utf-8',
-               "--B\r\nContent-Type: text/plain\r\n\r\nx\r\n" + pdf_part("B") + "--B--\r\n", top="")
+    """ONE part and no closer: the sniffer cannot rescue it, only the boundary of the FIRST Content-Type can."""
+    data = eml('multipart/mixed; boundary="B" charset=utf-8', pdf_part("B"))
     data = data.replace(b"\r\n\r\n--B", b"\r\nContent-Type: text/plain\r\n\r\n--B", 1)       # a second, ignored Content-Type
     assert "a.pdf" in names(data)
 
@@ -291,3 +291,14 @@ def test_the_module_version_is_the_pyproject_version():
     import belegtool_archives
     text = (pathlib.Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
     assert belegtool_archives.__version__ == re.search(r'(?m)^version\s*=\s*"([^"]+)"', text).group(1)
+
+
+# ---- N50 / P11 (never killed by a reliable test before: earlier "kills" were load-induced noise) ---------------------------
+def test_rfc2231_segment_numbers_with_three_digits_are_read():
+    assert "a.pdf" in names(eml('multipart/mixed; boundary*100="Sta"; boundary*101="rt" charset=x', pdf_part("Start")))
+
+
+@pytest.mark.parametrize("method, reason", [(10, "Verknüpfung"), (15, "Web-Verweis")])
+def test_only_the_low_three_bits_of_the_attachment_method_count(method, reason):
+    out = list(flat(archives.extract_email_to_structure(msg("s", "b", [{"name": "ref.pdf", "method": method}]), convert_member=Rec())))
+    assert any("ref.pdf – nicht importierbar" in n and reason in n for n in out), out
