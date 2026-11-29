@@ -6,7 +6,8 @@ Pure stdlib and free of imports from the other modules of the package, so both c
 """
 import codecs
 
-_SPECIAL = {65001: "utf-8", 1200: "utf-16-le", 20127: "ascii", 20866: "koi8-r", 21866: "koi8-u",
+_SPECIAL = {65001: "utf-8", 1200: "utf-16-le", 1201: "utf-16-be", 12000: "utf-32-le", 12001: "utf-32-be",
+            20127: "ascii", 20866: "koi8-r", 21866: "koi8-u", 20932: "euc_jp", 50220: "iso2022_jp",
             10000: "mac-roman", 51932: "euc-jp", 54936: "gb18030", 936: "gbk", 950: "big5"}
 
 

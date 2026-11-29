@@ -224,3 +224,45 @@ def test_only_oversized_variants_still_raise_for_the_body_and_give_none_for_the_
     assert message.subject is None
     with pytest.raises(msg_reader.MsgTooLarge):
         message.text_body
+
+
+# --- U: an empty Unicode string stream must not shadow a non-empty ANSI stream --------------------------------------------
+
+def test_empty_unicode_subject_does_not_shadow_the_ansi_subject():
+    tree = message_tree(None, "Text")
+    tree["__substg1.0_0037001F"] = b""                              # 0-byte UTF-16 stream
+    tree["__substg1.0_0037001E"] = "Kurz".encode("cp1252")
+    message = msg_reader.open_msg(cfb(tree))
+    assert message.subject == "Kurz"
+
+
+def test_empty_unicode_body_does_not_shadow_the_ansi_body(monkeypatch):
+    tree = message_tree(None, None)
+    tree["__substg1.0_1000001F"] = b""
+    tree["__substg1.0_1000001E"] = "Ansi-Text".encode("cp1252")
+    data = cfb(tree)
+    assert msg_reader.open_msg(data).text_body == "Ansi-Text"
+    shape, handed = run(data)
+    assert b"Ansi-Text" in handed[0][1]
+
+
+def test_empty_ansi_subject_does_not_shadow_the_unicode_subject():
+    tree = message_tree(None, "Text")
+    tree["__substg1.0_0037001F"] = "Uni".encode("utf-16-le")
+    tree["__substg1.0_0037001E"] = b""
+    assert msg_reader.open_msg(cfb(tree)).subject == "Uni"
+
+
+def test_non_empty_unicode_still_wins_over_ansi():
+    tree = message_tree(None, "Text")
+    tree["__substg1.0_0037001F"] = "Uni".encode("utf-16-le")
+    tree["__substg1.0_0037001E"] = "Ansi".encode("cp1252")
+    assert msg_reader.open_msg(cfb(tree)).subject == "Uni"
+
+
+def test_all_candidates_empty_gives_empty_string_and_absent_gives_none():
+    tree = message_tree(None, "Text")
+    tree["__substg1.0_0037001F"] = b""
+    tree["__substg1.0_0037001E"] = b""
+    assert msg_reader.open_msg(cfb(tree)).subject == ""
+    assert msg_reader.open_msg(cfb(message_tree(None, "Text"))).subject is None

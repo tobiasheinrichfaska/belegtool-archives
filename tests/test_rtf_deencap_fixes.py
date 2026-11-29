@@ -135,3 +135,91 @@ def test_codepages_codec_for_special_and_fallback():
     assert codepages.codec_for(1252) == "cp1252"
     assert codepages.codec_for(99999) == "latin-1"
     assert codepages.codec_for(99999, fallback="cp1252") == "cp1252"
+
+
+# --- S1: \binN carries N raw bytes that are skipped verbatim -----------------------------------------------------------
+
+def test_bin_payload_is_skipped_verbatim_and_not_read_as_braces():
+    # The one delimiter space after \bin3 belongs to the control word; the next 3 bytes "}}}" are data.
+    data = b"{\\rtf1\\ansi\\fromtext A\\bin3 }}}B}"
+    assert deencapsulate(data) == ("text", "AB")
+
+
+def test_bin_consumes_exactly_one_delimiter_space():
+    # \bin2 + one space, then the two bytes " A" are payload; only the "B" is text.
+    assert deencapsulate(b"{\\rtf1\\fromtext X\\bin2  AB}") == ("text", "XB")
+
+
+def test_bin0_skips_nothing():
+    assert deencapsulate(b"{\\rtf1\\fromtext A\\bin0 B}") == ("text", "AB")
+
+
+def test_truncated_bin_payload_is_clamped_to_the_input_end():
+    # Claims 99 bytes, only 3 remain: no exception, the text before it is kept.
+    assert deencapsulate(b"{\\rtf1\\fromtext A\\bin99 }}}") == ("text", "A")
+
+
+def test_bin_inside_a_skipped_pict_destination_ends_with_the_group():
+    # Payload = "}{}}" (4 bytes). The next "}" closes \pict, so "<p>y</p>" sits in the body group again and is kept.
+    data = b"{\\rtf1\\fromhtml1 <p>x</p>{\\pict\\bin4 }{}}}<p>y</p>}"
+    assert deencapsulate(data) == ("html", b"<p>x</p><p>y</p>")
+
+
+def test_bin_payload_inside_pict_is_not_interpreted_as_text():
+    # Payload "<p>" plus a fake closing brace: the bytes stay skipped and the real text after the group survives.
+    data = b"{\\rtf1\\fromhtml1 {\\pict\\bin5 <p>}}}<p>k</p>}"
+    assert deencapsulate(data) == ("html", b"<p>k</p>")
+
+
+# --- S2: a starred destination applies only to the next token --------------------------------------------------------
+
+def test_star_flag_does_not_leak_past_plain_text():
+    data = b"{\\rtf1\\ansi\\fromtext first \\* second\\par third}"
+    assert deencapsulate(data) == ("text", "first  second\r\nthird")
+
+
+def test_starred_destination_is_still_dropped():
+    assert deencapsulate(b"{\\rtf1\\fromtext a{\\*\\foo x}b}") == ("text", "ab")
+
+
+def test_star_before_a_brace_does_not_leak_into_the_group():
+    assert deencapsulate(b"{\\rtf1\\fromtext a\\*{\\par}b}") == ("text", "a\r\nb")
+
+
+# --- S3: a pending high surrogate is flushed before a BMP \u escape ---------------------------------------------------
+
+def test_lone_high_surrogate_is_flushed_before_a_bmp_escape():
+    data = b"{\\rtf1\\ansi\\uc0\\fromtext \\u-10179\\u65\\u-10179}"
+    assert deencapsulate(data) == ("text", "�A�")
+
+
+def test_lone_high_surrogate_is_flushed_before_a_bmp_escape_in_html():
+    data = b"{\\rtf1\\fromhtml1 \\u-10179\\u65 }"
+    assert deencapsulate(data) == ("html", b"&#65533;&#65;")
+
+
+# --- S5: additional Windows code pages ----------------------------------------------------------------------------------
+
+def test_new_codepage_ids_map_to_codecs():
+    from belegtool_archives import codepages
+    assert codepages.codec_for(50220) == "iso2022_jp"
+    assert codepages.codec_for(20932) == "euc_jp"
+    assert codepages.codec_for(1200) == "utf-16-le"
+    assert codepages.codec_for(1201) == "utf-16-be"
+    assert codepages.codec_for(12000) == "utf-32-le"
+    assert codepages.codec_for(12001) == "utf-32-be"
+
+
+def test_new_codepage_ids_decode_their_text():
+    from belegtool_archives import codepages
+    assert b"\xa4\xa2".decode(codepages.codec_for(20932)) == "あ"
+    assert "A".encode("utf-16-be").decode(codepages.codec_for(1201)) == "A"
+    assert "A".encode("utf-32-le").decode(codepages.codec_for(12000)) == "A"
+    assert "A".encode("utf-32-be").decode(codepages.codec_for(12001)) == "A"
+    assert "あ".encode("iso2022_jp").decode(codepages.codec_for(50220)) == "あ"
+
+
+def test_unknown_codepage_ids_still_use_the_given_fallback():
+    from belegtool_archives import codepages
+    assert codepages.codec_for(99998, fallback="cp1252") == "cp1252"
+    assert codepages.codec_for(99998) == "latin-1"

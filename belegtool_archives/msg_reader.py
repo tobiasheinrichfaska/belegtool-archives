@@ -251,7 +251,7 @@ class MsgMessage:
         base = (self._prefix if path is None else path) + ["__substg1.0_" + tag]
         uni, ansi = (base[:-1] + [base[-1] + "001F"]), (base[:-1] + [base[-1] + "001E"])
         order = (uni, ansi) if self.strings_unicode else (ansi, uni)
-        too_large = False
+        too_large = empty = False
         for p in order:                               # the other type is a fallback for sloppy writers
             try:
                 raw = self._stream_path(p, cap=MAX_BODY_BYTES)
@@ -260,12 +260,14 @@ class MsgMessage:
                 continue
             except MsgError:                          # truncated stream: never decode a partial string
                 raw = None
-            if raw is not None:
+            if raw:                                   # an empty stream is no value: the other type may have one
                 enc = "utf-16-le" if p is uni else self._encoding
                 return raw.decode(enc, "replace")
+            if raw is not None:
+                empty = True
         if too_large:                                 # nothing usable and at least one candidate was oversized
             raise MsgTooLarge("Stream größer als erlaubt")
-        return None
+        return "" if empty else None                  # every candidate that exists is empty
 
     def _meta_string(self, tag: str, path: Optional[List[str]] = None) -> Optional[str]:
         """A name-like string (subject, attachment names): ``None`` instead of :class:`MsgTooLarge`, so an

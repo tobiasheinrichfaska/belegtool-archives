@@ -107,7 +107,14 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
             emit_cp(0xFFFD)
             hi = None
 
-    for m in _TOKEN.finditer(rtf):
+    n_rtf = len(rtf)
+    pos = 0
+    while pos < n_rtf:
+        m = _TOKEN.match(rtf, pos)
+        if m is None:                  # a lone backslash at the very end: nothing to read
+            pos += 1
+            continue
+        pos = m.end()
         kind_ = "word" if m.group("word") is not None else m.lastgroup   # lastgroup would say "param"
         if kind_ != "hex":
             flush_bytes()
@@ -116,6 +123,10 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
             fallback_text = kind_ == "text" and st.fb > 0
             if not (kind_ == "word" and m.group("word") == b"u") and not fallback_text and kind_ not in ("open", "close"):
                 flush_hi()
+        # A starred destination (\*) applies to the very next token only: any token other than a control word
+        # (or the \* itself) ends it, so a later \par is not swallowed.
+        if not (kind_ == "word" or (kind_ == "sym" and m.group("sym") == b"*")):
+            st.star = False
         if kind_ == "open":
             if len(stack) >= _MAX_DEPTH:
                 return None
@@ -127,6 +138,14 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
             st = stack.pop()
         elif kind_ == "word":
             word, param = m.group("word"), m.group("param")
+            if word == b"bin":
+                # \binN: N raw bytes follow the single delimiter space (already part of this match). They are
+                # skipped verbatim, braces and backslashes included; a truncated payload ends at the input.
+                if st.star:
+                    st.star, st.skip = False, True
+                count = max(0, int(param)) if param is not None else 0
+                pos = min(n_rtf, pos + count)
+                continue
             if st.star:
                 st.star = False
                 # "\*\htmltag64 <body>" lexes as word "htmltag" + param 64; "mhtmltag" and every other
@@ -155,6 +174,7 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
                         else:
                             emit_cp(0xFFFD)
                     else:
+                        flush_hi()          # a lone high surrogate before a BMP character becomes U+FFFD first
                         emit_cp(code)
                 st.fb = st.uc
             elif not html and not st.skip:
