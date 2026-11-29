@@ -1194,6 +1194,9 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     if budget.can_take_member():
                         budget.take_member()
                         out.append(_not_importable("Anhänge", reason="MIME-Struktur nicht lesbar (Multipart ohne gültige Grenze)"))
+                    else:
+                        out.append(_not_importable("Weitere Teile", reason="Limit überschritten"))
+                        break
                     continue
                 if part.get_content_maintype() == "multipart" or part is body_part or id(part) in skip:
                     continue
