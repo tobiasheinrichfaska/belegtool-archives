@@ -932,6 +932,31 @@ def _filename_of(part) -> Optional[str]:
         return part.get_filename()
 
 
+# Extensions for an attachment without a usable name (by content type, else by the first bytes).
+_CTYPE_EXT = {
+    "application/pdf": ".pdf", "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/png": ".png", "image/gif": ".gif",
+    "image/tiff": ".tif", "image/webp": ".webp", "image/heic": ".heic", "image/bmp": ".bmp",
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/zip": ".zip", "message/rfc822": ".eml", "audio/mpeg": ".mp3",
+    "text/plain": ".txt", "text/html": ".html",
+}
+_MAGIC_EXT = ((b"%PDF", ".pdf"), (b"\xff\xd8\xff", ".jpg"), (b"\x89PNG\r\n\x1a\n", ".png"))
+# Signature / encryption control parts of S/MIME and PGP/MIME: no payload of their own (a NAMED one is still listed).
+_CONTROL_TYPES = frozenset({"application/pgp-signature", "application/pgp-encrypted",
+                            "application/pkcs7-signature", "application/x-pkcs7-signature"})
+_DESCRIPTION_NAME = re.compile(r'[^\s\\/:*?"<>|]{1,100}\.[A-Za-z0-9]{1,8}')
+
+
+def _description_name(part) -> Optional[str]:
+    """A nameless part sometimes carries its file name in ``Content-Description`` ("Rechnung.pdf"); a sentence does not count."""
+    try:
+        text = _decode_header_words(_unfold(_raw_header(part, "content-description") or "")).strip()
+    except Exception:
+        return None
+    return text if _DESCRIPTION_NAME.fullmatch(text) else None
+
+
 # A mail starts with a header field ("Name:" — RFC 5322 field-name characters, any case) or an mbox "From " line.
 _HEADER_LIKE = re.compile(rb"\A(?:\xef\xbb\xbf)?\s*(?:[!-9;-~]+:|From )")
 
@@ -1121,6 +1146,20 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 else:
                     out.append(_not_importable(file_name, reason="zu groß"))
 
+        generated = set()  # generated attachment names of THIS mail ("Anhang.pdf", "Anhang 2.pdf", ...)
+
+        def _anhang(ext: str, described: Optional[str] = None) -> str:
+            if described and described not in generated:
+                generated.add(described)
+                return described
+            n = 1
+            while True:
+                name = "Anhang" + ("" if n == 1 else f" {n}") + ext
+                if name not in generated:
+                    generated.add(name)
+                    return name
+                n += 1
+
         skip = set()  # ids of the parts of an attached message: they belong to ITS folder, not to this level
 
         def _add_bytes(content: bytes, name: str) -> None:
@@ -1178,27 +1217,35 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             # An inline part with a filename is an attachment unless it is text (a signature), an image (handled
             # below, embedded images keep their own branch) or a multipart container: Apple Mail and several
             # mobile clients send PDFs as "Content-Disposition: inline; filename=Rechnung.pdf" (R9-3).
-            if "attachment" in disp or (fname and ("inline" not in disp or maintype not in ("text", "image", "multipart"))):
-                if not fname or "." not in fname:
-                    _ctype_ext = {
-                        "application/pdf": ".pdf", "image/jpeg": ".jpg",
-                        "image/png": ".png", "image/tiff": ".tif",
-                        "application/msword": ".doc",
-                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
-                        "application/zip": ".zip",
-                        "message/rfc822": ".eml",
-                        "text/plain": ".txt", "text/html": ".html",
-                    }.get(part.get_content_type(), "")
-                    fname = (fname or "Anhang") + _ctype_ext
+            explicit = "attachment" in disp or bool(fname and ("inline" not in disp or maintype not in ("text", "image", "multipart")))
+            ctype = part.get_content_type()
+            cid = (_raw_header(part, "content-id") or "").strip("<>")
+            # R10-1: a binary leaf with neither a filename nor a disposition (python MIMEApplication without add_header,
+            # a PDF inline in multipart/related with only a Content-ID, a single-part PDF mail) is still the sender's
+            # payload; so is an image that is neither inline nor referenced. Only the control parts of signatures and
+            # PGP/MIME (no payload of their own) stay out; an EMPTY unnamed part leaves no entry at all.
+            loose = not explicit and ctype not in _CONTROL_TYPES and (
+                maintype not in ("text", "image", "multipart", "message") or (maintype == "image" and "inline" not in disp and not cid))
+            if explicit or loose:
                 content = part.get_payload(decode=True)
+                if not fname or "." not in fname:
+                    ext = _CTYPE_EXT.get(ctype) or next((e for sig, e in _MAGIC_EXT if (content or b"").startswith(sig)), "")
+                    if not fname:
+                        fname = _anhang(ext, loose and _description_name(part))
+                    else:
+                        fname += ext
                 if content:
                     _add_bytes(content, fname)
                 elif maintype == "message":                # delivery-status / partial / external-body ...: a list payload
                     skip.update(id(p) for p in part.walk())
                     budget.take_member()
                     out.append(_not_importable(fname, reason="Nachrichtenteil nicht unterstützt"))
+                elif explicit and str(part.get_payload() or "").strip():
+                    # R10-3: text that decodes to nothing (invalid base64) must leave a trace; a truly empty body stays
+                    # silent (pinned by test_an_empty_ordinary_attachment_stays_silent)
+                    budget.take_member()
+                    out.append(_not_importable(fname, reason="Inhalt nicht dekodierbar"))
             elif maintype == "image":
-                cid = (_raw_header(part, "content-id") or "").strip("<>")
                 if "inline" in disp or cid:
                     fname = fname or f"Bild_{cid or 'inline'}.png"
                     content = part.get_payload(decode=True)
