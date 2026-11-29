@@ -199,22 +199,41 @@ def test_ten_nested_levels_are_opened_the_eleventh_is_not():
 
 
 # --------------------------------------------- shared budget (no compounding)
+def _deflated_zip_bytes(members: dict) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        for name, payload in members.items():
+            z.writestr(name, payload)
+    return buf.getvalue()
+
+
 def test_decoded_byte_budget_is_shared_across_nesting(monkeypatch):
-    pdf = create_valid_pdf(pages=1)
+    # Each PDF is padded so its DECODED size P dominates, while the deflated inner
+    # zip blobs stay tiny. Otherwise the outer zip's read of a nested blob (capped by
+    # the remaining budget) would trip before the budget logic under test runs.
+    pdf = create_valid_pdf(pages=1) + b"%" + b"0" * 20000
     p = len(pdf)
-    inner1 = _zip_bytes({"one.pdf": pdf})
-    inner2 = _zip_bytes({"two.pdf": pdf})
+    inner1 = _deflated_zip_bytes({"one.pdf": pdf})
+    inner2 = _deflated_zip_bytes({"two.pdf": pdf})
     outer = _zip_bytes({"i1.zip": inner1, "i2.zip": inner2})
+    # precondition: the blobs fit comfortably inside the budget reads below
+    assert max(len(inner1), len(inner2)) < p // 4
 
-    # Enough to read both inner-zip blobs + the FIRST pdf + only half the second.
-    # Per-call budgets would reset to max for each nested call and import BOTH pdfs;
-    # a shared budget runs out and degrades the second → exactly one PDF survives.
-    budget = len(inner1) + len(inner2) + p + p // 2
-    monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", budget)
-
+    # Budget = one PDF + half a PDF. Nested blobs are not charged themselves (their
+    # members are). i1's pdf consumes P; i2 (P bytes, only P//2 left) is refused as a
+    # whole by the per-container pre-check → degraded, not raised. Exactly one PDF
+    # survives. Per-call budgets would reset for each nested call and import BOTH.
+    monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", p + p // 2)
     struct = archives.extract_zip_to_structure(outer)
-    assert len(_pdf_leaves(struct)) == 1
+    leaves = _pdf_leaves(struct)
+    assert [n["name"] for n in leaves] == ["one.pdf"]
     assert any("nicht importierbar" in n["name"] for n in _walk(struct))
+
+    # Control: with a large budget the same input imports BOTH PDFs, no degradation.
+    monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 10 * p)
+    struct = archives.extract_zip_to_structure(outer)
+    assert sorted(n["name"] for n in _pdf_leaves(struct)) == ["one.pdf", "two.pdf"]
+    assert not any("nicht importierbar" in n["name"] for n in _walk(struct))
 
 
 def test_shared_member_budget_bounds_total(monkeypatch):

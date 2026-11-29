@@ -283,7 +283,10 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 raise ValueError(
                     f"ZIP-Archiv enthält zu viele Einträge ({len(members)} > {budget.max_members})."
                 )
-            total_uncompressed = sum(info.file_size for info in members)
+            # Nestable members are not charged themselves (their own extract charges
+            # their parts), so they stay out of the declared-size pre-check as well.
+            total_uncompressed = sum(info.file_size for info in members
+                                     if not _is_nestable(_split_member_path(info.filename)[1]))
             if total_uncompressed > budget.bytes_remaining:
                 # Declared sizes are forgeable: reject only THIS archive, never drain
                 # the shared budget (that would fail unrelated siblings).
@@ -353,6 +356,9 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                                 f"{_fmt_size(budget.max_bytes)}."
                             )
                         budget.take_bytes(got - reserve)  # settle reservation to actual size
+                        if _is_nestable(base):
+                            # The nested extract charges its own parts; do not charge twice.
+                            budget.take_bytes(-got)
                         content = b"".join(chunks)
                 except _ArchiveTooLarge:
                     raise
@@ -483,23 +489,30 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         # PLAIN tar only: the stream above is already inflated; auto-detection
         # ("r:*") would inflate a still-compressed inner layer UNBOUNDED again.
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
-            # Stop at max_members+1 entries of ANY kind (no full getmembers walk).
+            # Only regular files count toward max_members (like zip, which skips
+            # directories); a separate, larger walk guard bounds non-file entries.
             file_members = []
             seen = 0
+            walk_limit = 10 * budget.max_members
             while True:
                 m = tf.next()
                 if m is None:
                     break
                 seen += 1
-                if seen > budget.max_members:
+                if seen > walk_limit:
                     raise ValueError(
-                        f"TAR-Archiv enthält zu viele Einträge (> {budget.max_members})."
+                        f"TAR-Archiv enthält zu viele Einträge (> {walk_limit})."
                     )
                 if m.isfile():
                     file_members.append(m)
+                    if len(file_members) > budget.max_members:
+                        raise ValueError(
+                            f"TAR-Archiv enthält zu viele Einträge (> {budget.max_members})."
+                        )
 
             # Per-container cheap pre-checks against TAR-Bomben (declared sizes).
-            total_uncompressed = sum(m.size for m in file_members)
+            total_uncompressed = sum(m.size for m in file_members
+                                     if not _is_nestable(_split_member_path(m.name)[1]))
             # Compressed: members are slices of the already-charged stream.
             if not compressed and total_uncompressed > budget.bytes_remaining:
                 raise ValueError(
@@ -534,8 +547,12 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                             f"TAR-Archiv überschreitet beim Entpacken das Limit von "
                             f"{_fmt_size(budget.max_bytes)}."
                         )
-                    if not compressed:
+                    if not compressed and not _is_nestable(base):
                         budget.take_bytes(len(content))
+                    elif compressed and _is_nestable(base):
+                        # Part of the already-charged stream; the nested extract charges
+                        # its own parts, so refund the container's bytes.
+                        budget.take_bytes(-len(content))
                     _insert_by_path(result, folders, _member_result(
                         content, base, _depth, budget, _folder_depth + len(folders)))
                 except _ArchiveTooLarge:
@@ -699,7 +716,10 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 except (LookupError, UnicodeError):
                     # Unknown charset (e.g. unknown-8bit): keep the mail, decode leniently.
                     raw = body_part.get_payload(decode=True) or b""
-                    body_content = raw.decode("utf-8", "replace")
+                    try:
+                        body_content = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        body_content = raw.decode("cp1252", "replace")
 
             # Nur Struktur protokollieren, nie den Mail-Inhalt (PII).
             logger.debug("Body-Länge: %d Zeichen", len(body_content))
@@ -745,7 +765,23 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 else:
                     yield p
 
+            used_names = {file_name}
+
+            def _uniq(name: str) -> str:
+                # Same name twice in one container: 'Bild.png' -> 'Bild (2).png'.
+                if name not in used_names:
+                    used_names.add(name)
+                    return name
+                stem, ext = os.path.splitext(name)
+                i = 2
+                while f"{stem} ({i}){ext}" in used_names:
+                    i += 1
+                name = f"{stem} ({i}){ext}"
+                used_names.add(name)
+                return name
+
             def _add_leaf(content, fname: str) -> None:
+                fname = _uniq(fname)
                 budget.take_member()
                 if not content:  # zero-byte / undecodable: stub instead of vanishing
                     result.append(_not_importable(fname, reason="leer"))
@@ -795,12 +831,15 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     fname = fname or (f"Bild_{cid}.png" if cid else "Bild_inline.png"
                                       if "inline" in disp else "Bild" + (_ctype_ext.get(ctype) or ".png"))
                     _add_leaf(part.get_payload(decode=True), fname)
-                elif maintype != "multipart" and not (maintype == "text" and id(part) in alt_ids):
+                elif maintype != "multipart" and not (
+                        maintype == "text"
+                        and (id(part) in alt_ids or ctype != content_type)):
                     # No filename, no disposition (e.g. bare application/pdf): never drop silently.
+                    # Nameless text leaves of another type than the body are renderings of it, not attachments.
                     ext = _ctype_ext.get(ctype) or (mimetypes.guess_extension(ctype) or "")
                     budget.take_member()
                     result.append(_not_importable(
-                        "Anhang" + ext, reason="kein Dateiname"))
+                        _uniq("Anhang" + ext), reason="kein Dateiname"))
         except _NotAMail as e:
             raise ValueError("Ungültige MSG-Datei") from e
         except Exception:

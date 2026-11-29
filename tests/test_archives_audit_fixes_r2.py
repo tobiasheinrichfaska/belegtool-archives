@@ -123,7 +123,7 @@ def test_z4_tar_member_count_stops_early(monkeypatch):
     monkeypatch.setattr(archives, "_ARCHIVE_MAX_MEMBERS", 3)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
-        for i in range(50):  # directories count too
+        for i in range(50):  # non-file entries hit the walk guard (10 x max)
             d = tarfile.TarInfo(f"d{i}")
             d.type = tarfile.DIRTYPE
             tf.addfile(d)
@@ -137,7 +137,7 @@ def test_z4_tar_member_count_stops_early(monkeypatch):
     monkeypatch.setattr(tarfile.TarFile, "next", spy)
     with pytest.raises(ValueError, match="zu viele"):
         archives.extract_tar_to_structure(buf.getvalue())
-    assert len(calls) <= 6
+    assert len(calls) <= 10 * 3 + 5  # stops at the walk guard, not after all 50
 
 
 # ---- EML ----
