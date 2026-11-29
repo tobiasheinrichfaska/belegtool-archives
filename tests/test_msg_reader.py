@@ -147,11 +147,15 @@ def test_truncated_and_bit_flipped_files_only_fail_cleanly():
         for _ in range(rnd.randint(1, 6)):
             b[rnd.randrange(len(b))] = rnd.randrange(256)
         cases.append(bytes(b))
+    outcomes = []
     for data in cases:  # every case must end in a result or a ValueError, nothing else
         try:
             archives.extract_email_to_structure(data, convert_member=lambda c, n: create_valid_pdf())
+            outcomes.append("result")
         except ValueError:
-            pass
+            outcomes.append("ValueError")
+    assert len(outcomes) == len(cases) and set(outcomes) <= {"result", "ValueError"}
+    assert "result" in outcomes and "ValueError" in outcomes  # both outcomes occur: intact-enough and broken files
 
 
 def test_a_directory_cycle_terminates():
@@ -161,9 +165,10 @@ def test_a_directory_cycle_terminates():
     struct.pack_into("<I", data, off + 128 + 72, 1)   # entry 1: right sibling = itself
     # Reaching the end of this call is the assertion: the reader must terminate on a cyclic directory.
     try:
-        archives.extract_email_to_structure(bytes(data), convert_member=lambda c, n: create_valid_pdf())
+        outcome = archives.extract_email_to_structure(bytes(data), convert_member=lambda c, n: create_valid_pdf())
     except ValueError:
-        pass
+        outcome = "ValueError"
+    assert outcome == "ValueError" or isinstance(outcome, list)
 
 
 def test_short_garbage_is_rejected_cleanly():

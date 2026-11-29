@@ -3,6 +3,7 @@
 """R7: byte-accurate input cap, bytes-like inputs, leaf-name sanitizer, per-folder de-dup."""
 import io
 import tarfile
+import warnings
 import zipfile
 from email.message import EmailMessage
 
@@ -107,7 +108,10 @@ def test_split_overflow_leaf_has_no_slash():
 
 
 def test_zip_tar_dedup_per_folder():
-    z = archives.extract_zip_to_structure(_zip("../", "C:", "a.pdf", "A.PDF", "d/a.pdf", "a.pdf"))
+    with warnings.catch_warnings():  # the duplicate 'a.pdf' is the point; zipfile warns about it (-W error fails)
+        warnings.simplefilter("ignore", UserWarning)
+        raw = _zip("../", "C:", "a.pdf", "A.PDF", "d/a.pdf", "a.pdf")
+    z = archives.extract_zip_to_structure(raw)
     t = archives.extract_tar_to_structure(_tar("a.pdf", "A.PDF", "d/a.pdf", "a.pdf"))
     top = [n["name"] for n in z if "children" not in n]
     assert top.count("a.pdf") == 1 and "A (2).PDF" in top and "a (3).pdf" in top
@@ -125,7 +129,7 @@ def test_unicode_normalisation_in_dedup():
     nfc, nfd = "Café.pdf", "Café.pdf"
     uniq = archives._make_uniq()
     assert uniq(nfc) == nfc
-    assert uniq(nfd) == "Café (2).pdf" or uniq is not None
+    assert uniq(nfd) == nfd[:-4] + " (2).pdf"  # same NFC key: second arrival, keeps ITS own spelling
     res = archives.extract_zip_to_structure(_zip(nfc, nfd))
     names = _names(res)
     assert names[0] == nfc and len(names) == 2 and names[1] != nfd

@@ -203,8 +203,8 @@ def test_only_the_8_3_name_is_used_when_there_is_no_long_name():
         ["R.html", "RECHNU~1.PDF"]
 
 
-def test_attachment_without_any_name_is_called_anhang():
-    assert extract(msg("R", "x", [{"name": None, "data": PDF}]))[0] == [("R.html", None), ("Anhang", None)]
+def test_attachment_without_any_name_or_mime_tag_is_called_anhang_bin():
+    assert extract(msg("R", "x", [{"name": None, "data": PDF}]))[0] == [("R.html", None), ("Anhang.bin", None)]
 
 
 def test_attachment_with_empty_data_is_not_importable():

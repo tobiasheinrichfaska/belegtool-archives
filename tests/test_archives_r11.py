@@ -49,48 +49,54 @@ def _names(nodes):
 # --- A: EML header-group pre-scan -----------------------------------------------------------------------------------
 def _passes(raw):
     archives._scan_eml_bytes(raw)
+    return True
 
 
 def _rejected(raw):
-    with pytest.raises(ValueError, match="E-Mail"):
+    """The rejection message (so a test pins WHICH limit fired)."""
+    with pytest.raises(ValueError, match="E-Mail") as exc:
         archives._scan_eml_bytes(raw)
+    return str(exc.value)
 
 
 def test_folded_params_attack_is_rejected():
     # 80k parameters, folded every 40 items: no physical line is long, but the header group is ~0.8 MB.
     items = [b"p%d=v" % i for i in range(80_000)]
     folded = b";\r\n ".join(b"; ".join(items[i:i + 40]) for i in range(0, len(items), 40))
-    _rejected(HDR + b"Content-Type: text/plain; " + folded + b"\r\n\r\nbody")
+    assert "zu vielen Parametern" in _rejected(HDR + b"Content-Type: text/plain; " + folded + b"\r\n\r\nbody")
 
 
 def test_whitespace_continuation_header_block_is_rejected():
-    _rejected(HDR + b"Subject: s\r\n" + b" \r\n" * 1_000_000 + b"\r\nbody")
+    assert "zu viele Kopfzeilen mit strukturierten Feldern" in _rejected(
+        HDR + b"Subject: s\r\n" + b" \r\n" * 1_000_000 + b"\r\nbody")
 
 
 def test_long_folded_header_rejected_by_size():
-    _rejected(HDR + b"Subject: s\r\n" + b" " + b"f" * 70_000 + b"\r\n\r\nbody")
+    assert "zu langen Kopfzeilenblock (> 64 KiB)" in _rejected(
+        HDR + b"Subject: s\r\n" + b" " + b"f" * 70_000 + b"\r\n\r\nbody")
 
 
 def test_pretty_json_body_passes():
     body = b"{\r\n" + b'  "a": [\r\n' + b'    {"k": 1},\r\n' * 7500 + b"  ]\r\n}\r\n"
-    _passes(HDR + b"Content-Type: text/plain\r\nContent-Transfer-Encoding: 7bit\r\n\r\n" + body)
+    assert _passes(HDR + b"Content-Type: text/plain\r\nContent-Transfer-Encoding: 7bit\r\n\r\n" + body)
 
 
 def test_200k_line_csv_passes():
-    _passes(HDR + b"\r\n" + b"1;2\r\n" * 300_000)
+    assert _passes(HDR + b"\r\n" + b"1;2\r\n" * 300_000)
 
 
 def test_wrapped_html_mail_passes():
     html = b"<p>" + b"word " * 4000
     wrapped = b"\r\n".join(html[i:i + 998] for i in range(0, len(html), 998))
-    _passes(HDR + b"Content-Type: text/html\r\n\r\n" + wrapped)
+    assert _passes(HDR + b"Content-Type: text/html\r\n\r\n" + wrapped)
 
 
 def test_minified_8bit_html_line_judged_by_the_same_rule():
     line = b"<html><body>" + b"x" * 190_000 + b"</body></html>"
-    _passes(HDR + b"\r\n" + line)  # no field-name-like prefix: not a header group
-    _passes(HDR + b"\r\nNote:" + line)  # r12: unparsed field name, 190 KB < 1 MiB sanity bound
-    _rejected(HDR + b"\r\nSubject:" + line)  # starts like a parsed header: one group of 190 KB
+    assert _passes(HDR + b"\r\n" + line)  # no field-name-like prefix: not a header group
+    assert _passes(HDR + b"\r\nNote:" + line)  # r12: unparsed field name, 190 KB < 1 MiB sanity bound
+    # starts like a parsed header: one group of 190 KB
+    assert "zu langen Kopfzeilenblock (> 64 KiB)" in _rejected(HDR + b"\r\nSubject:" + line)
 
 
 def test_adversarial_inputs_get_the_expected_verdict():
@@ -103,9 +109,9 @@ def test_adversarial_inputs_get_the_expected_verdict():
     for build, accepted in cases:
         raw = build()
         if accepted:
-            archives._scan_eml_bytes(raw)
+            assert _passes(raw)
         else:
-            _rejected(raw)
+            assert "zu langen Kopfzeilenblock (> 64 KiB)" in _rejected(raw)
         del raw
 
 

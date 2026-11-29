@@ -150,7 +150,7 @@ def test_whitespace_only_lines_rejected():
 
 def test_many_tiny_body_lines_pass():
     # r11: the short-lines rule is gone (it rejected legitimate CSV bodies); body lines are no header group
-    archives._scan_eml_bytes(HDR + b"\r\n" + b"ab\n" * 250_000)
+    assert archives._scan_eml_bytes(HDR + b"\r\n" + b"ab\n" * 250_000) is None  # accepted
 
 
 def test_hostile_nested_eml_degrades_to_a_stub():
@@ -163,14 +163,14 @@ def test_normal_big_mail_is_not_rejected():
     b64 = (b"A" * 76 + b"\r\n") * 270_000  # ~20 MB attachment
     to = b"To: " + b",\r\n ".join(b"user%d@example.org, other%d@example.org" % (i, i) for i in range(1000)) + b"\r\n"
     raw = HDR + to + b"\r\n" + b64
-    archives._scan_eml_bytes(raw)  # no exception
+    assert archives._scan_eml_bytes(raw) is None  # accepted
 
 
 def test_adversarial_runs_just_below_limit_pass_without_quadratic_blowup():
     raw = (b"H: x\r\n" + b" cccccccccccccccccccc\r\n" * 2700) * 40
-    archives._scan_eml_bytes(raw)
+    assert archives._scan_eml_bytes(raw) is None
     raw = (b"X: a" + b";" * 999 + b"\r\n") * 400
-    archives._scan_eml_bytes(raw)
+    assert archives._scan_eml_bytes(raw) is None
 
 
 def test_real_eml_still_imports():

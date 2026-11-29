@@ -40,7 +40,10 @@ TAR stream, corrupt                     min(len(out)+partial,       same + 1024 
 TAR stream, truncated                   len(out)                    len(out)                    no
 TAR stream, over the cap                nothing (byte budget        len(out) (+ 1024)           no
                                         must not fill)
-TAR stream, too many streams            len(out)                    1024 per stream             no
+TAR stream, too many streams            len(out)                    1024 per ACCEPTED stream    no
+                                                                    (the refused one pays
+                                                                    nothing; the cost is
+                                                                    clamped to work_remaining)
 TAR member (plain tar)                  len(content)                len(content)                container member:
                                                                                                 its own charge
 TAR member (compressed tar)             len(content) minus the      same as bytes               container member:

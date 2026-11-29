@@ -12,6 +12,8 @@ archive import, variant-blob unpack (.belegtool open) and the OOXML .rels scan.
 import io
 import zipfile
 
+import pytest
+
 from belegtool_archives.limits import unsupported_zip_member
 from belegtool_archives import archives
 from helpers import create_valid_pdf
@@ -194,11 +196,9 @@ def test_double_compressed_tar_is_refused_not_inflated_unbounded():
     import bz2
     import gzip
     blob = gzip.compress(bz2.compress(_tar_with({"doc.pdf": create_valid_pdf(pages=1)})))
-    try:
-        names = [n["name"] for n in _walk(archives.extract_tar_to_structure(blob))]
-        raise AssertionError(f"gz(bz2(tar)) wurde geöffnet: {names}")
-    except ValueError:
-        pass  # refused — tarfile must not auto-inflate the second layer unbounded
+    # refused — tarfile must not auto-inflate the second layer unbounded
+    with pytest.raises(ValueError, match="Ungültiges TAR-Archiv"):
+        archives.extract_tar_to_structure(blob)
 
 
 def test_multi_stream_gzip_tar_keeps_all_members():

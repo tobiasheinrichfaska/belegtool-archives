@@ -169,43 +169,32 @@ def claim_name(children: List[Dict[str, Any]], name: str, leaf: bool, max_leaf: 
     cand, i = name, 1
     while sibling_key(cand) in keys:
         i += 1
+        suffix = f" ({i})"
         if leaf:
-            stem, ext = os.path.splitext(cap_name(name, len(f" ({i})"), max_leaf))
-            cand = f"{stem} ({i}){ext}"
+            stem, ext = os.path.splitext(cap_name(name, len(suffix), max_leaf))
+            cand = f"{stem}{suffix}{ext}"
         else:
-            cand = f"{name} ({i})"
+            # Folders / containers keep the suffix at the very end ('x.zip (2)'); the name is capped first so the
+            # suffix never pushes it past the leaf limit.
+            cand = f"{cap_name(name, len(suffix), max_leaf)}{suffix}"
     if isinstance(children, Siblings):
         children.keys.add(sibling_key(cand))
     return cand
 
 
-def ensure_folder(children: List[Dict[str, Any]], folder_name: str, max_leaf: Limit) -> Dict[str, Any]:
+def ensure_folder(children: Siblings, folder_name: str, max_leaf: Limit) -> Dict[str, Any]:
     """Find an existing PLAIN folder dict named ``folder_name`` in ``children`` (so siblings
     merge under one folder), else create and append one. Nested-container nodes and leaves are
     never merge targets: a colliding folder gets a distinct name ('x.zip (2)'), whichever of the
     two arrived first. Returns the folder."""
-    if isinstance(children, Siblings):
-        found = children.plain.get(sibling_key(folder_name))
-        if found is not None:
-            return found
-        name = claim_name(children, folder_name, False, max_leaf)
-        folder = {"name": name, "children": Siblings()}
-        children.append(folder)
-        children.plain[sibling_key(folder_name)] = folder
-        children.plain[sibling_key(name)] = folder
-        return folder
-    name = folder_name
-    i = 1
-    while True:
-        for c in children:
-            if "children" in c and c.get("name") == name and not isinstance(c, ContainerNode):
-                return c
-        if not any(c.get("name") == name for c in children):
-            break
-        i += 1
-        name = f"{folder_name} ({i})"
-    folder = {"name": name, "children": []}
+    found = children.plain.get(sibling_key(folder_name))
+    if found is not None:
+        return found
+    name = claim_name(children, folder_name, False, max_leaf)
+    folder = {"name": name, "children": Siblings()}
     children.append(folder)
+    children.plain[sibling_key(folder_name)] = folder
+    children.plain[sibling_key(name)] = folder
     return folder
 
 
@@ -215,7 +204,7 @@ def insert_by_path(root_children: List[Dict[str, Any]], folder_parts: List[str],
     merged on demand), so an archive's own subfolders become real folder nodes
     instead of a path baked into the leaf name. The node's name is made unique among its
     siblings (folders, containers and leaves alike)."""
-    cur = root_children
+    cur: Any = root_children  # a Siblings in practice (archives.py always passes one); a plain list only appends
     for part in folder_parts:
         cur = ensure_folder(cur, part, max_leaf)["children"]
     if isinstance(cur, Siblings):

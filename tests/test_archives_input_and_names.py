@@ -199,7 +199,7 @@ def test_eml_attachment_names_are_single_safe_leaves(fn):
         nm = n["name"]
         assert not any(c in nm for c in "/\\:\x00"), nm
         assert len(nm) <= 150
-        assert nm == nm.strip(" .") or nm.startswith("Anhang")
+        assert nm == nm.strip(" .")
     att = [n["name"] for n in out][1:]
     assert len(att) == 1
     if fn == "x" * 300 + ".pdf":
@@ -282,7 +282,7 @@ def test_msg_names_sanitized_and_case_insensitive_dedup(monkeypatch):
 def test_msg_subject_base_name_safe(monkeypatch):
     _fake_msg(monkeypatch, "a\x00b\\c", lambda A, M: [])
     out = archives.extract_email_to_structure(CFB)
-    assert out[0]["name"] == "ab_c – nicht importierbar" or out[0]["name"].startswith("ab_c")
+    assert [n["name"] for n in out] == ["ab_c – nicht importierbar"]
 
 
 # ---------------------------------------------------------------- dedup

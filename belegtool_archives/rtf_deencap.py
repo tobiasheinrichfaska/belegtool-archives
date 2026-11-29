@@ -176,7 +176,10 @@ def deencapsulate(rtf: bytes, default_cp: Optional[int] = None) -> Optional[Tupl
                 st.uc = min(max(0, int(param)), 32)
             elif word == b"u" and param is not None:
                 if not st.skip and (not html or st.tag or not st.htmlrtf):
-                    code = int(param) & 0xFFFF
+                    value = int(param)
+                    # RTF writes a UTF-16 unit as signed 16 bit: -32768..65535 is valid; anything else is not a unit
+                    # (masking would turn 65536 into U+0000).
+                    code = value & 0xFFFF if -32768 <= value <= 65535 else 0xFFFD
                     if 0xD800 <= code <= 0xDBFF:          # high surrogate: wait for its low half
                         flush_hi()
                         hi = code

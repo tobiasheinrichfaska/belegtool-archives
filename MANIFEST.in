@@ -1,0 +1,3 @@
+include README.md LICENSE COPYING CONTRIBUTING.md
+recursive-include tests *.py *.md
+global-exclude __pycache__ *.py[cod]

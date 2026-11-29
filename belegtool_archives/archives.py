@@ -52,11 +52,31 @@ class _OutputTooLarge(ValueError):
     """The converter's output does not fit the remaining budget: THIS member degrades to a stub."""
 
 
+def _as_bytesio(out: Any) -> io.BytesIO:
+    """The converter's result as a plain ``io.BytesIO`` positioned at 0 (a converter that wrote into a BytesIO and
+    returned it unrewound would otherwise give an empty leaf). A plain BytesIO is rewound in place, a subclass or any
+    other buffer / file-like object is copied (file-likes from their start)."""
+    if type(out) is io.BytesIO:
+        out.seek(0)
+        return out
+    if isinstance(out, io.BytesIO):
+        return io.BytesIO(out.getvalue())
+    if isinstance(out, (bytes, bytearray, memoryview)):
+        return io.BytesIO(out)
+    if hasattr(out, "read"):
+        try:
+            if out.seekable():
+                out.seek(0)
+        except Exception:
+            pass
+        return io.BytesIO(out.read())
+    return io.BytesIO(out)
+
+
 def _convert(budget: "_Budget", content: bytes, name: str) -> io.BytesIO:
     """Run the converter and charge the output that is retained in the result tree: the part beyond the input
     (which is already charged), so a PDF passed through unchanged costs nothing extra. Work is charged either way."""
-    out = (budget.convert_member or _default_convert_member)(content, name)
-    out = out if isinstance(out, io.BytesIO) else io.BytesIO(out)
+    out = _as_bytesio((budget.convert_member or _default_convert_member)(content, name))
     delta = max(0, out.getbuffer().nbytes - len(content))
     if delta:
         fits = budget.fits(delta)
@@ -148,11 +168,6 @@ def _path_depth_limit() -> int:
     return _MAX_PATH_DEPTH
 
 
-def _cap_name(name: str, extra: int = 0) -> str:
-    """Cap ``name`` at _MAX_LEAF_NAME - ``extra`` characters, keeping a short extension."""
-    return _names.cap_name(name, extra, _leaf_limit)
-
-
 def _safe_leaf_name(name: Any, fallback: str) -> str:
     """One safe LEAF name (see :func:`names.safe_leaf_name`), at most _MAX_LEAF_NAME characters."""
     return _names.safe_leaf_name(name, fallback, _leaf_limit)
@@ -174,14 +189,6 @@ class _MemberNamer(_names.MemberNamer):
 
     def __init__(self) -> None:
         super().__init__(_leaf_limit, _path_depth_limit)
-
-
-def _claim_name(children: List[Dict[str, Any]], name: str, leaf: bool) -> str:
-    return _names.claim_name(children, name, leaf, _leaf_limit)
-
-
-def _ensure_folder(children: List[Dict[str, Any]], folder_name: str) -> Dict[str, Any]:
-    return _names.ensure_folder(children, folder_name, _leaf_limit)
 
 
 def _insert_by_path(root_children: List[Dict[str, Any]], folder_parts: List[str],
@@ -428,6 +435,40 @@ def _declared_zip_entries(data: bytes) -> Optional[int]:
     return total
 
 
+_ZIP_ENCRYPTED_REASON = "verschlüsselt (Passwort erforderlich)"
+
+
+def _member_refusal(info: zipfile.ZipInfo) -> Optional[str]:
+    """Stub reason when a ZIP member is refused WITHOUT being read (None when it is read). The single source for the
+    declared-size pre-check and the member loop, so a refused member never counts against the declared sum and can
+    never be inflated: unsupported compression method, encrypted flag, ratio-guard suspect (declared sizes only)."""
+    unsafe = unsupported_zip_member(info)
+    if unsafe:
+        return unsafe
+    if info.flag_bits & 0x1:
+        return _ZIP_ENCRYPTED_REASON
+    # S-5: huge declared member + absurd ratio. Cheap pre-filter on the DECLARED sizes only; the real bound is the
+    # actual-read budget. Thresholds are read at call time.
+    if (info.file_size > ZIP_SUSPECT_MEMBER_BYTES
+            and info.file_size > ZIP_SUSPECT_RATIO * max(info.compress_size, 1)):
+        return ZIP_RATIO_REFUSAL
+    return None
+
+
+def _zip_error_reason(exc: BaseException) -> str:
+    """Short fixed stub reason for an error zipfile raised while reading ONE member: never ``str(exc)`` (stdlib
+    messages embed ZipInfo reprs and file names)."""
+    import zlib
+    if isinstance(exc, NotImplementedError):  # a RuntimeError subclass: test first
+        return "nicht unterstütztes Verfahren"
+    if isinstance(exc, RuntimeError):
+        text = str(exc).lower()
+        return _ZIP_ENCRYPTED_REASON if ("encrypted" in text or "password" in text) else type(exc).__name__
+    if isinstance(exc, (zipfile.BadZipFile, zlib.error, EOFError)):
+        return "Archiv beschädigt"
+    return type(exc).__name__
+
+
 def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], convert_member: Optional[ConvertMember] = None,
                              *, _depth: int = 0, _budget: Optional["_Budget"] = None,
                              _folder_depth: int = 0) -> List[Dict[str, Any]]:
@@ -476,7 +517,8 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
                 raise ValueError(
                     f"ZIP-Archiv enthält zu viele Einträge ({len(members)} > {budget.max_members})."
                 )
-            total_uncompressed = sum(info.file_size for info in members)
+            # Members the loop refuses without reading (_member_refusal) are never inflated: not part of the sum.
+            total_uncompressed = sum(info.file_size for info in members if _member_refusal(info) is None)
             if total_uncompressed > budget.read_room:
                 # Declared sizes are forgeable: reject only THIS archive, never drain
                 # the shared budget (that would fail unrelated siblings).
@@ -506,18 +548,11 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
                 if budget.read_room <= 0:
                     _insert_by_path(result, folders, _not_importable(base, reason="Limit überschritten"))
                     continue
-                # bzip2/LZMA members decompress UNBOUNDED before any read cap applies
-                # (CPython zipfile) — refuse them instead of trusting the declared size.
-                unsafe = unsupported_zip_member(info)
-                if unsafe:
-                    _insert_by_path(result, folders, _not_importable(base, reason=unsafe))
-                    continue
-                # S-5: huge declared member + absurd ratio -> degrade THIS member (nothing
-                # is inflated). Cheap pre-filter on the DECLARED sizes only; the real bound
-                # is the actual-read budget below. Thresholds are read at call time.
-                if (info.file_size > ZIP_SUSPECT_MEMBER_BYTES
-                        and info.file_size > ZIP_SUSPECT_RATIO * max(info.compress_size, 1)):
-                    _insert_by_path(result, folders, _not_importable(base, reason=ZIP_RATIO_REFUSAL))
+                # bzip2/LZMA members decompress UNBOUNDED before any read cap applies, encrypted ones cannot be read,
+                # ratio-suspect ones are not worth inflating: refused up front, never opened.
+                refusal = _member_refusal(info)
+                if refusal:
+                    _insert_by_path(result, folders, _not_importable(base, reason=refusal))
                     continue
                 # One bad member (encrypted, corrupt stream) degrades WITH its reason
                 # instead of aborting the whole archive — mirrors the tar loop.
@@ -570,7 +605,7 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
                 except _ArchiveTooLarge:
                     raise
                 except Exception as e:
-                    _insert_by_path(result, folders, _not_importable(base, reason=str(e)))
+                    _insert_by_path(result, folders, _not_importable(base, reason=_zip_error_reason(e)))
                     continue
                 node = _member_result(
                     content, base, _depth, budget, _folder_depth + len(folders), charged)
@@ -582,15 +617,16 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
     return result
 
 
-def _tar_decompressor_factory(head: bytes):
+def _tar_decompressor_factory(head: bytes, empty_stream: bool = False):
     """Factory for the matching decompressor, or None for plain tar. The bz2 check
     is STRICT (level digit + block magic "1AY&SY"): a plain tar whose first member
-    is named "BZh9_…" must not be mistaken for bzip2."""
+    is named "BZh9_…" must not be mistaken for bzip2. ``empty_stream`` (a stream that FOLLOWS another one) also
+    accepts the end-of-stream magic of an EMPTY bzip2 stream (what pbzip2 may append)."""
     if head.startswith(b"\x1f\x8b"):
         import zlib
         return lambda: zlib.decompressobj(wbits=47)  # gzip container
     if (head.startswith(b"BZh") and head[3:4].isdigit() and head[3:4] != b"0"
-            and head[4:10] == b"1AY&SY"):
+            and (head[4:10] == b"1AY&SY" or (empty_stream and head[4:10] == b"\x17rE8P\x90"))):
         import bz2
         return bz2.BZ2Decompressor
     if head.startswith(b"\xfd7zXZ\x00"):
@@ -636,7 +672,8 @@ def _inflate_one_stream(dec, mv, start: int, room: int):
 
 def _inflate_tar_stream(data: bytes, budget: "_Budget"):
     """A gz/bz2/xz-compressed tar stream, inflated bounded by the remaining
-    budget. Returns ``(tar_bytes, compressed)``. A compressed stream is charged ONCE
+    budget. Returns ``(tar_bytes, compressed, trailing)``; ``trailing`` is True when non-NUL bytes follow the last
+    compressed stream. A compressed stream is charged ONCE
     here (len of the inflated tar, padding included); its members are slices of that
     and are NOT charged again. A plain tar passes through uncharged and its members
     are charged when read.
@@ -650,7 +687,7 @@ def _inflate_tar_stream(data: bytes, budget: "_Budget"):
     double-compressed gz(bz2(tar)) cannot re-open the unbounded tarfile path."""
     make = _tar_decompressor_factory(data[:10])
     if make is None:
-        return data, False
+        return data, False, False
     limit = budget.read_room
     work_bound = budget.work_bound
     out = bytearray()
@@ -659,10 +696,14 @@ def _inflate_tar_stream(data: bytes, budget: "_Budget"):
     streams = 0
     while True:
         streams += 1
-        budget.take_work(_STREAM_WORK_COST)  # empty members inflate 0 bytes: charge per stream
-        if streams > _MAX_TAR_STREAMS:
+        if streams > _MAX_TAR_STREAMS:  # cap first: the stream that is refused is not charged
             budget.take_bytes(len(out))
             raise ValueError("Ungültiges TAR-Archiv (zu viele Datenströme)")
+        # empty members inflate 0 bytes: charge per stream, but never beyond the work that is left
+        cost = min(_STREAM_WORK_COST, max(0, budget.work_remaining))
+        budget.take_work(cost)
+        if cost < _STREAM_WORK_COST:
+            raise _ArchiveTooLarge(f"TAR-Archiv: {_WORK_MSG} ({_fmt_size(budget.max_work)}).")
         dec = make()
         try:
             part, truncated, pos = _inflate_one_stream(dec, mv, pos, limit - len(out))
@@ -689,13 +730,16 @@ def _inflate_tar_stream(data: bytes, budget: "_Budget"):
             budget.take_bytes(len(out))
             budget.take_work(len(out))
             raise ValueError("Ungültiges TAR-Archiv (unvollständig komprimiert)")
-        if pos >= len(mv) or _tar_decompressor_factory(bytes(mv[pos:pos + 10])) is None:
-            break  # drained (trailing bytes, if any, are the tar parser's problem)
+        # The NEXT stream picks its own decompressor from its own magic bytes (gzip, bzip2 and xz may be mixed).
+        make = _tar_decompressor_factory(bytes(mv[pos:pos + 10]), empty_stream=True) if pos < len(mv) else None
+        if make is None:
+            break  # drained
     # Success: charge the inflated stream once (nested tgz with zero padding must
     # not inflate beyond the cap for free); members are then not charged again.
     budget.take_bytes(len(out))
     budget.take_work(len(out))
-    return bytes(out), True
+    # Non-NUL bytes behind the last stream are no stream: reported like data behind a plain tar's end marker.
+    return bytes(out), True, _RE_NON_NUL.search(data, pos) is not None
 
 
 def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], convert_member: Optional[ConvertMember] = None,
@@ -721,7 +765,7 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
     data = _read_input(path_or_bytes, _budget is None, lenient=True)
 
     try:
-        data, compressed = _inflate_tar_stream(data, budget)
+        data, compressed, trailing = _inflate_tar_stream(data, budget)
     except _ArchiveTooLarge as e:
         raise ValueError(str(e)) from e
 
@@ -818,7 +862,7 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
 
             # Data behind the first end-of-archive marker (a second tar appended, tar + NUL block + tar) is
             # never parsed: say so instead of dropping it silently. A pure-NUL tail is normal block padding.
-            if _RE_NON_NUL.search(data, tf.offset) is not None:
+            if trailing or _RE_NON_NUL.search(data, tf.offset) is not None:
                 if budget.can_take_member():
                     budget.take_member()
                 result.append(_not_importable("<Weitere Daten nach Archivende>", reason="ignoriert"))
@@ -977,12 +1021,23 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
             try:
                 raw_name = att.name
                 ctype = (getattr(att, "mime_type", None) or "").split(";")[0].strip().lower()
-                if att.kind == "data" and ctype:  # PR_ATTACH_MIME_TAG: same dispatch rules as the EML path
-                    raw_name = _name_for_ctype(raw_name, ctype) if raw_name else "Anhang" + _ext_for_ctype(ctype)
-                fname = uniq(_safe_leaf_name(raw_name, "Anhang"))
+                if att.kind == "data":
+                    # PR_ATTACH_MIME_TAG: same dispatch rules as the EML path; nameless: 'Anhang.<ext>' ('.bin' when
+                    # the tag is missing or unknown), never a bare 'Anhang' that no dispatcher could recognise.
+                    if raw_name and ctype:
+                        raw_name = _name_for_ctype(raw_name, ctype)
+                    elif not raw_name:
+                        raw_name = "Anhang" + _ext_for_ctype(ctype)
                 if att.kind == "embedded":
-                    out.append(_embedded_message(att, fname, depth, folder_depth, uniq))
-                elif att.kind != "data":
+                    # Only the FINAL name is claimed ('Bericht' + embedded 'Bericht' -> 'Bericht', 'Bericht.msg').
+                    cand = _safe_leaf_name(raw_name, "Anhang")
+                    if not _is_nestable(cand):
+                        cand = _safe_leaf_name(att.display_name or cand, "Anhang") + ".msg"
+                    fname = uniq(cand)
+                    out.append(_embedded_message(att, fname, depth, folder_depth))
+                    continue
+                fname = uniq(_safe_leaf_name(raw_name, "Anhang"))
+                if att.kind != "data":
                     out.append(_not_importable(fname, reason=att.reason))
                 elif att.size:
                     if not budget.fits(att.size):
@@ -1000,11 +1055,9 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                 out.append(_not_importable(fname if fname else "Anhang"))
         return out
 
-    def _embedded_message(att, fname: str, depth: int, folder_depth: int, uniq) -> Dict[str, Any]:
+    def _embedded_message(att, fname: str, depth: int, folder_depth: int) -> Dict[str, Any]:
         """An attached Outlook message is recursed into a folder of ITS body + attachments (extract-msg
         degraded it to "nicht importierbar"); same depth/budget rules as every nested container."""
-        if not _is_nestable(fname):
-            fname = uniq(_safe_leaf_name(att.display_name or fname, "Anhang") + ".msg")
         if depth + 1 > budget.max_depth or folder_depth + 1 >= _MAX_TOTAL_FOLDER_DEPTH:
             return _not_importable(fname, reason="zu tief verschachtelt")
         try:

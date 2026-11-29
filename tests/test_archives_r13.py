@@ -48,9 +48,9 @@ def test_rfc2231_continuations_and_long_encoded_filename_pass():
 def test_four_thousand_to_addresses_still_pass():
     to = b"To: " + b", ".join(b"u%d@example.org" % i for i in range(4000))
     raw = b"From: a@b.de\r\n" + to + b"\r\nSubject: s\r\n\r\nbody\r\n"
-    archives._scan_eml_bytes(raw)
+    assert archives._scan_eml_bytes(raw) is None  # accepted
     # semicolons in an unparsed field never count
-    archives._scan_eml_bytes(b"X-Foo: " + b";a=b" * 13000 + b"\r\n\r\nbody\r\n")
+    assert archives._scan_eml_bytes(b"X-Foo: " + b";a=b" * 13000 + b"\r\n\r\nbody\r\n") is None
 
 
 def _zip(files):

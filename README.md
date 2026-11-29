@@ -10,10 +10,12 @@ host application. Origin: split out with its full history from DigitalerUnterlag
 ## What it does
 
 - Recurses into nested containers: `.zip`, `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.tgz`, `.tbz`, `.tbz2`, `.txz`, `.eml` and `.msg`,
-  inside another container or inside a mail. Nesting is limited to 10 levels. One budget (decoded bytes, materialized members and total
+  inside another container or inside a mail. The top-level container and 10 nested levels are opened; a container found inside the 10th
+  nested level becomes the stub `<name> – nicht importierbar (zu tief verschachtelt)`. One budget (decoded bytes, materialized members and total
   work) is shared by all levels of one import.
-- ZIP members are read only as stored or deflated (bzip2 and LZMA members are refused). Tar streams (gzip, bzip2, xz; multi-stream) are
-  inflated within the remaining budget.
+- ZIP members are read only as stored or deflated (bzip2 and LZMA members are refused), see [ZIP member stubs](#zip-member-stubs). Tar streams
+  (gzip, bzip2, xz; multi-stream, the type of each stream is read from its own magic bytes, so gzip, bzip2 and xz streams may be mixed in one
+  file) are inflated within the remaining budget.
 - Zip ratio guard: a member declared larger than 100 MiB **and** more than 200x its compressed size is degraded individually
   (`<name> – nicht importierbar (ZIP-Archiv enthält einen Eintrag mit unplausibler Kompressionsrate)`); siblings are still extracted.
   It only looks at the declared header sizes, so it is a cheap pre-filter, **not** a security boundary. The real boundary is the
@@ -32,11 +34,13 @@ Exported by `belegtool_archives/__init__.py` (`__all__`):
 - `extract_tar_to_structure(path_or_bytes, convert_member=None)`: tar archive, optionally gzip, bzip2 or xz compressed.
 - `extract_email_to_structure(path_or_bytes, convert_member=None)`: one mail, EML or MSG. The format is decided by the file signature
   (CFB means MSG).
-- `convert_member`: the second parameter of all three functions, positional or keyword; everything after it is internal and keyword-only. It is the host callable described under [Converter contract](#converter-contract).
 - `ConvertMember`: type alias of that callable, `Callable[[bytes, str], bytes | io.BytesIO]`.
 - `unsupported_zip_member(info)`: returns a German reason string when a `zipfile.ZipInfo` uses a refused compression method, and `""` otherwise.
 - `BOMB_CAP_BYTES`: the decoded-byte cap of one import, 500 MB.
 - `BOMB_CAP_ENTRIES`: the member cap of one import, 500.
+
+`convert_member` is not an export: it is the second parameter of all three `extract_*` functions, positional or keyword; everything after it is
+internal and keyword-only. It is the host callable described under [Converter contract](#converter-contract).
 
 Each `path_or_bytes` argument accepts a file path, `bytes`, or a binary file object. Keyword arguments starting with `_` are internal
 (used for recursion) and not part of the API. Each `extract_*` function returns a list of nodes: leaves `{"name", "content"}` with a
@@ -96,27 +100,44 @@ For hosts that inject `convert_member`:
   its input. Such a call starts a fresh budget and a fresh depth counter, so it bypasses every shared limit.
 - **Untrusted input:** no external fetches, no macros or active content, and a time limit per conversion. The library enforces none of
   these.
+- **Output buffer:** the converter may return `bytes`, a `bytearray`/`memoryview`, an `io.BytesIO` or another binary file object. The leaf's
+  `content` is always a plain `io.BytesIO` positioned at 0: a plain `BytesIO` is rewound in place (a converter that wrote into a `BytesIO` and
+  returned it without `seek(0)` is fine), anything else is copied (file objects are read from their start).
 - **Top-level input:** capped at 1000 MB, twice the byte cap. A larger container is rejected with `ValueError('Container zu groß ...')`
   before it is parsed. The input is read fully into memory, so enforce your own upload limit before calling any `extract_*` function.
+
+## Host coupling
+
+Besides the public API, a host may depend on a few private names (the host application re-exports `_ARCHIVE_MAX_DEPTH`,
+`_ARCHIVE_MAX_MEMBERS`, `_ARCHIVE_MAX_UNCOMPRESSED_BYTES`, `_MAX_PATH_DEPTH`, `_MAX_TOTAL_FOLDER_DEPTH`, `_Budget`, `_new_budget`, `_not_importable`
+and `_split_member_path` from `belegtool_archives.archives`). `_Budget` lives in `budget.py` since the split and its constructor requires the
+keyword `max_work` (`_Budget(max_bytes, max_members, max_depth, convert_member, max_work=...)`). It is private API: a host must build a
+budget through `archives._new_budget(convert_member)`, which reads the current caps, and never call `_Budget(...)` itself.
 
 ## Naming
 
 - **ZIP/TAR member paths:** split at `/` and `\`. Each folder name and leaf name then goes through the same sanitizing:
   control and format characters are removed, `\`, `/` and `:` become `_`, leading spaces and trailing dots and spaces are removed, Windows
   device names (`CON`, `NUL`, `COM1`, ...) get a `_` prefix, and the result is at most 150 characters with its extension kept.
-  Leaf names never contain `/`, `\` or `:`.
-- **Folder depth:** a member path creates at most 24 folder levels. Beyond that the remaining segments are joined with `_` into the leaf
-  name. The total folder depth of one import, counting container nesting and member paths together, is capped at 120.
+  Leaf names never contain `/`, `\` or `:`. **Leading dots are stripped:** `.hidden.pdf` becomes `hidden.pdf`; a bare extension such as
+  `.pdf` becomes `_.pdf` (so the dispatcher still sees the extension).
+- **Folder depth:** a member path has at most 24 segments, that is at most 23 folders plus the file name. Beyond that the remaining segments
+  are joined with `_` into the leaf name (`d0/.../d23/x.pdf` becomes `d23_x.pdf` in the 23rd folder). The total folder depth of one import, counting container nesting and member paths together, is capped at 120.
 - **EML/MSG leaf names**: a single leaf name, control and format characters are removed, at most 150 characters. In the name built from
   subject and date (the mail body entry), `:` and `/` become `-` exactly as in 0.1.0, so a subject time `09:15:00` still appears as
   `09-15-00`; a backslash becomes `_`. In attachment names `\`, `/` and `:` become `_`. For attachment names
   the email parser unescapes quoted-string backslashes first (a header `filename="a\\b.pdf"` is read as `a\b.pdf`), and that backslash
   then becomes `_` too.
-- **Duplicates:** names that clash inside one folder get ` (2)`, ` (3)`, ... before the extension. Comparison is case-insensitive and
+- **Duplicates:** names that clash inside one folder get ` (2)`, ` (3)`, ... before the extension. A clashing folder or nested-container node
+  (`x.zip` next to a folder `x.zip/`) gets the suffix at the end (`x.zip (2)`); the name is shortened first, so no name ever exceeds 150 characters. Comparison is case-insensitive and
   Unicode-normalized, so `Bild.png` and `BILD.png` become `Bild.png` and `BILD (2).png`.
-- **Nameless mail parts:** an attachment without a name becomes `Anhang.<ext>`, with the extension from its content type (`.bin` when the
-  type is unknown). A nameless image becomes `Bild_<Content-ID>`, `Bild_inline` (inline image without Content-ID), or `Bild<ext>`. A
-  nameless attached mail is named after its subject with `.eml`. An attachment name without any extension gets the content type's
+- **Nameless mail parts:** a nameless part with an attachment disposition is a normal LEAF named `Anhang.<ext>`, with the extension from its
+  content type (`.bin` when the type is unknown): a nameless vCard, text or PNG attachment becomes `Anhang.vcf`, `Anhang.txt` or `Anhang.png`.
+  A nameless MSG data attachment follows the same rule with its MIME tag (`PR_ATTACH_MIME_TAG`), and `Anhang.bin` without one. For parts
+  WITHOUT an attachment disposition: a nameless image becomes `Bild_<Content-ID>`, `Bild_inline` (inline image without Content-ID), or
+  `Bild<ext>`, and nameless text parts that are not a rendering of the body become stubs (`kein Dateiname`, `Kalendereintrag`,
+  `Kontakt (vCard)`, see below). A nameless attached mail is named after its subject with `.eml`. An embedded `.msg` claims only its final
+  name (`Bericht` as data plus an embedded `Bericht` give `Bericht` and `Bericht.msg`). An attachment name without any extension gets the content type's
   extension appended. A name whose extension the dispatcher does not know (`Belege.2024`) gets the content type's extension appended
   when that maps to a known type.
 - **Host responsibility:** hosts that write to disk must still join paths safely, by resolving the target and checking that it stays
@@ -129,19 +150,29 @@ For hosts that inject `convert_member`:
 - Nameless signature and delivery-report parts of a mail: `application/pgp-signature`, `application/pkcs7-signature`,
   `application/x-pkcs7-signature`, `message/delivery-status`, `message/disposition-notification` and `message/feedback-report`.
 - ZIP directory entries, and TAR entries that are neither regular files nor links (directories, FIFOs, devices).
-- macOS metadata in ZIP and TAR, also when nested: the `__MACOSX/` tree, AppleDouble sidecars (`._*`) and `.DS_Store`. Other dotfiles are kept.
+- macOS metadata in ZIP and TAR, also when nested: the `__MACOSX/` tree, AppleDouble sidecars (`._*`) and `.DS_Store`. Other dotfiles lose their leading dots (`.hidden.pdf` becomes `hidden.pdf`).
 
 **Stub labels** (each one is `<label> – nicht importierbar (<reason>)`):
 
 - `<member name>` with reason `Verknüpfung`: a TAR symbolic or hard link. The stub counts as a member; the link target is never opened or followed.
-- `Weitere Einträge` (ZIP/TAR), `Weitere Anhänge` (MSG) and `Weitere Teile` (EML) with reason `Limit überschritten`: the member limit is
-  reached, and the rest of the container is not read.
+- `Weitere Anhänge` (MSG) and `Weitere Teile` (EML) with reason `Limit überschritten`: the member limit is reached, and the rest of the
+  mail is not read. `Weitere Einträge` (ZIP/TAR) appears only when the SHARED budget runs out inside a nested container. A top-level ZIP or TAR
+  with more than 500 entries is refused as a whole (`ValueError`, see [Error messages](#error-messages)).
 - `zu tief verschachtelt`: the nesting limit or the total folder-depth limit is reached, and the container is not opened.
-- `Anhang.ics` with reason `Kalendereintrag` and `Anhang.vcf` with reason `Kontakt (vCard)`: nameless calendar or vCard parts. Other
-  nameless text parts get the reason `kein Dateiname`.
+- `Anhang.ics` with reason `Kalendereintrag` and `Anhang.vcf` with reason `Kontakt (vCard)`: nameless calendar or vCard parts WITHOUT an
+  attachment disposition (with one they are leaves `Anhang.ics` / `Anhang.vcf`). Other nameless text parts get the reason `kein Dateiname`.
 - `zu groß`: the part does not fit the remaining byte budget, or the body is over the cap.
 - MSG attachments that carry no data get the reasons `Anhang ohne Daten`, `Verknüpfung statt Datei nicht unterstützt`,
   `Web-Verweis nicht unterstützt` or `benutzerdefinierter Anhang nicht unterstützt`.
+
+**ZIP member stubs:** these reasons are fixed texts; zipfile's own messages (which embed `ZipInfo` reprs) never reach a stub.
+
+- `nicht unterstütztes Komprimierverfahren (<n>)`, `verschlüsselt (Passwort erforderlich)` and the ratio-guard reason are decided from the
+  header alone: the member is never opened, and it does not count in the declared-size pre-check of its archive (so a refused huge member
+  cannot make its legitimate siblings fail).
+- `Archiv beschädigt` (bad CRC, broken deflate stream), `nicht unterstütztes Verfahren` (zipfile raises `NotImplementedError`) or, for any other
+  unexpected error, the exception type name only (for example `KeyError`).
+- Reasons produced by this library itself (`Limit überschritten`, converter reasons, `PDF-Inhalt ungültig`, ...) are unchanged.
 
 **Mail bodies:**
 
@@ -174,7 +205,8 @@ top-level `.eml` raises `ValueError`, and a nested one becomes a stub carrying t
 - Attachments are read from MSG only up to the remaining budget. An attachment whose properties cannot be read is kept as data when its
   data stream is readable.
 - Tar: data after the first end-of-archive marker (a second tar appended, a tar + NUL block + tar) is not parsed. It shows up as the stub
-  `<Weitere Daten nach Archivende> – nicht importierbar (ignoriert)`; a pure NUL tail (block padding) does not.
+  `<Weitere Daten nach Archivende> – nicht importierbar (ignoriert)`; a pure NUL tail (block padding) does not. The same holds for a
+  compressed tar: non-NUL bytes behind the last gzip/bzip2/xz stream give that stub, NUL padding does not.
 - MSG attachments: the MIME tag (`PR_ATTACH_MIME_TAG`, 0x370E) is used like the content type of an EML part, so `Rechnung` with MIME
   `application/pdf` becomes `Rechnung.pdf` and `x.dat` with `application/zip` is opened.
 - Paths: a path argument must be a regular file (`ValueError('Pfad ist keine reguläre Datei')` for a FIFO or device); a missing file or a
@@ -193,13 +225,29 @@ top-level `.eml` raises `ValueError`, and a nested one becomes a stub carrying t
 | Materialized members per import (`BOMB_CAP_ENTRIES`) | 500 |
 | Nesting depth | 10 levels |
 | Compressed streams per tar (gzip, bzip2 or xz members) | 1000 |
-| Folder depth per member path / per import | 24 / 120 |
+| Path segments per member (folders + file name) / folder depth per import | 24 (23 folders) / 120 |
 | Length of one leaf name | 150 characters |
 | MSG: body stream read | 64 MB |
 | MSG: compressed RTF read / decoded RTF | 32 MB / 32 MB |
 | MSG: properties of a message / of one attachment | 4 MB / 1 MB |
 
 Declared sizes (ZIP, TAR) are only a cheap pre-check. The bytes that actually decode are charged to the budget.
+
+## Error messages
+
+`ValueError` texts a host can see from the `extract_*` functions (German; nested containers never raise, they become stubs carrying the text):
+
+- `Ungültiges ZIP-Archiv`, `Ungültiges TAR-Archiv`, `Ungültiges TAR-Archiv (zu viele Datenströme)`,
+  `Ungültiges TAR-Archiv (unvollständig komprimiert)`, `Ungültige MSG-Datei`.
+- `ZIP-Archiv enthält zu viele Einträge (<n> > 500).` and `TAR-Archiv enthält zu viele Einträge (> 500).` (a flat top-level archive with more than
+  500 entries is refused; the declared entry count is checked first against 10 times the limit).
+- `ZIP-Archiv würde unkomprimiert <size> belegen (Limit: ...)`, `TAR-Archiv würde unkomprimiert ...`, `... überschreitet beim Entpacken das Limit von ...`
+  and `... Gesamtmenge entpackter Daten überschreitet das Limit (...)`: declared or actual size over the byte or work cap.
+- `Container zu groß (Limit: ...)`: the top-level input is over twice the byte cap.
+- `E-Mail enthält zu viele Teile (> 10000)`, `E-Mail enthält zu viele Kopfzeilen mit strukturierten Feldern (> 2048 KiB)`,
+  `E-Mail enthält einen zu langen Kopfzeilenblock (> <n> KiB)`, `E-Mail enthält eine Kopfzeile mit zu vielen Parametern (> 200)`.
+- `MSG-Unterstützung nicht installiert (optionale Pakete olefile, compressed-rtf)`: a top-level `.msg` without the extra `msg`.
+- `Pfad ist keine reguläre Datei`, `Datei nicht gefunden oder nicht lesbar`: path arguments.
 
 ## Install
 
