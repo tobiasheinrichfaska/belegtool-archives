@@ -15,7 +15,7 @@ pass. In HTML mode the output is at most about twice the input (a ``\\uN`` contr
 """
 import codecs
 import re
-from typing import Optional, Tuple, Union
+from typing import Any, List, Optional, Tuple, Union
 
 from . import codepages
 
@@ -84,8 +84,8 @@ def deencapsulate(rtf: bytes, default_cp: Optional[int] = None) -> Optional[Tupl
     codec = _codec(cp)
     dec = codecs.getincrementaldecoder(codec)("replace")
     html = kind == "html"
-    out = bytearray() if html else []
-    stack = []
+    out: Any = bytearray() if html else []
+    stack: List[_State] = []
     st = _State()
     pending = bytearray()          # consecutive \'hh bytes, decoded together (multibyte codepages)
     hi = None                      # pending UTF-16 high surrogate from \uN

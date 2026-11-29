@@ -27,20 +27,18 @@ import os
 import re
 import stat
 import struct
-import unicodedata
 import zipfile
 from email import policy
 from email.parser import BytesParser
 from typing import Any, Callable, Dict, List, Optional, Union
 
 from . import msg_reader
+from . import names as _names
+from .budget import ConvertMember, _Budget, _fmt_size  # noqa: F401  (re-exported: tests use archives._Budget)
 from .limits import (BOMB_CAP_BYTES, BOMB_CAP_ENTRIES, ZIP_RATIO_REFUSAL,
                      ZIP_SUSPECT_MEMBER_BYTES, ZIP_SUSPECT_RATIO, unsupported_zip_member)
 
 logger = logging.getLogger("belegtool_archives")
-
-#: ``convert_member(content, name) -> PDF bytes | io.BytesIO``; raises on failure.
-ConvertMember = Callable[[bytes, str], Union[bytes, io.BytesIO]]
 
 
 def _default_convert_member(content: bytes, name: str) -> io.BytesIO:
@@ -100,7 +98,7 @@ _ARCHIVE_MAX_INPUT_BYTES_FACTOR = 2
 
 # Longest leaf name we ever produce for mail parts (the extension survives truncation).
 _MAX_LEAF_NAME = 150
-_MAX_KEPT_EXT = 10
+_MAX_KEPT_EXT = _names.MAX_KEPT_EXT
 
 # How deep we follow a container nested inside another container (#12). The
 # imported top-level container is depth 0; each level down adds 1. A container
@@ -123,13 +121,72 @@ _NESTABLE_EXTS = {".zip", ".tar", ".tgz", ".tbz2", ".tbz", ".txz", ".eml", ".msg
 _TAR_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz")
 
 
-def _fmt_size(n: int) -> str:
-    """Human unit for limit messages (small test/host caps must not read "0 MB")."""
-    if n >= 1024 * 1024:
-        return f"{n // (1024 * 1024)} MB"
-    if n >= 1024:
-        return f"{n // 1024} KB"
-    return f"{n} Bytes"
+# Guard the folder depth built from a single member path. A crafted member name
+# (zip names allow up to 64 KB) like "a/a/.../x.pdf" would otherwise spawn thousands
+# of nested folder nodes from ONE member — amplification the byte/member bomb caps
+# don't catch — and could blow the recursion limit in from_recursive_array. Beyond
+# the cap the overflow collapses back into the leaf name (no data lost, depth bounded).
+_MAX_PATH_DEPTH = 24
+
+# --- naming helpers: the logic lives in names.py; the wrappers below hand it the limits, read from THIS
+# module at call time (tests monkeypatch _MAX_LEAF_NAME / _MAX_PATH_DEPTH here).
+_RESERVED_DEVICE = _names._RESERVED_DEVICE  # noqa: F401
+_BARE_EXT = _names._BARE_EXT  # noqa: F401
+_STRIP_CATEGORIES = _names._STRIP_CATEGORIES  # noqa: F401
+_DRIVE_SEG = _names._DRIVE_SEG  # noqa: F401
+_ContainerNode = _names.ContainerNode
+_Siblings = _names.Siblings
+_sibling_key = _names.sibling_key
+_is_os_metadata = _names.is_os_metadata
+
+
+def _leaf_limit() -> int:
+    return _MAX_LEAF_NAME
+
+
+def _path_depth_limit() -> int:
+    return _MAX_PATH_DEPTH
+
+
+def _cap_name(name: str, extra: int = 0) -> str:
+    """Cap ``name`` at _MAX_LEAF_NAME - ``extra`` characters, keeping a short extension."""
+    return _names.cap_name(name, extra, _leaf_limit)
+
+
+def _safe_leaf_name(name: Any, fallback: str) -> str:
+    """One safe LEAF name (see :func:`names.safe_leaf_name`), at most _MAX_LEAF_NAME characters."""
+    return _names.safe_leaf_name(name, fallback, _leaf_limit)
+
+
+def _make_uniq(initial=()):
+    """Per-container, case-insensitive name de-duplicator (see :func:`names.make_uniq`)."""
+    return _names.make_uniq(initial, _leaf_limit)
+
+
+def _split_member_path(name: str, max_parts: int = _MAX_PATH_DEPTH):
+    """Split a member path into (folder_parts, basename), folder depth <= _MAX_PATH_DEPTH
+    (see :func:`names.split_member_path`)."""
+    return _names.split_member_path(name, max_parts, _path_depth_limit)
+
+
+class _MemberNamer(_names.MemberNamer):
+    """Sanitizes folder/leaf names of one ZIP/TAR container (see :class:`names.MemberNamer`)."""
+
+    def __init__(self) -> None:
+        super().__init__(_leaf_limit, _path_depth_limit)
+
+
+def _claim_name(children: List[Dict[str, Any]], name: str, leaf: bool) -> str:
+    return _names.claim_name(children, name, leaf, _leaf_limit)
+
+
+def _ensure_folder(children: List[Dict[str, Any]], folder_name: str) -> Dict[str, Any]:
+    return _names.ensure_folder(children, folder_name, _leaf_limit)
+
+
+def _insert_by_path(root_children: List[Dict[str, Any]], folder_parts: List[str],
+                    node: Dict[str, Any]) -> None:
+    _names.insert_by_path(root_children, folder_parts, node, _leaf_limit)
 
 
 def _input_cap() -> int:
@@ -146,6 +203,7 @@ def _read_input(src: Any, top_level: bool, lenient: bool = False) -> bytes:
     ``__bytes__`` differs from its ``__len__`` cannot slip through). A path must be a regular file (a FIFO or device
     would block forever); a missing file or directory is a ValueError too."""
     cap = _input_cap() if top_level else None
+    data: Any
     if isinstance(src, str):
         try:
             # O_NONBLOCK: opening a FIFO swapped in after any earlier check must not block; the type is
@@ -194,151 +252,28 @@ def _read_input(src: Any, top_level: bool, lenient: bool = False) -> bytes:
     return data
 
 
-def _cap_name(name: str, extra: int = 0) -> str:
-    """Cap ``name`` at _MAX_LEAF_NAME - ``extra`` characters, keeping a short extension."""
-    limit = max(1, _MAX_LEAF_NAME - extra)
-    if len(name) <= limit:
-        return name
-    stem, ext = os.path.splitext(name)
-    if not stem or not ext or len(ext) > _MAX_KEPT_EXT or len(ext) >= limit:
-        return name[:limit].rstrip(" .") or name[:limit]
-    return stem[:limit - len(ext)].rstrip(" .") + ext
-
-
-_RESERVED_DEVICE = re.compile(r"^(CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])$", re.IGNORECASE)
-# a bare extension, incl. the multi-part archive extensions that dispatch as containers ('.tar.gz' -> '_.tar.gz')
-_BARE_EXT = re.compile(r"^\.+((?i:tar\.(?:gz|bz2|xz))|[A-Za-z0-9]{1,10})$")
-_STRIP_CATEGORIES = {"Cc", "Cf", "Zl", "Zp"}
-
-
-def _safe_leaf_name(name: Any, fallback: str) -> str:
-    """One safe LEAF name (EML/MSG/ZIP/TAR): no control/format characters (Cc, Cf incl. bidi
-    overrides and zero-width, Zl, Zp), no path separators or ':' (replaced by '_', never turned
-    into folders), no trailing dots/spaces or leading spaces, at most _MAX_LEAF_NAME characters;
-    a bare extension ('.zip') becomes ``fallback`` + extension so dispatch keeps working
-    (EML/MSG pass 'Anhang' -> 'Anhang.zip'; ZIP/TAR members pass '_' -> '_.zip'); lone
-    surrogates (tarfile surrogateescape names) become '_';
-    Windows device names (CON, NUL, COM1, COM¹ ...) get a '_' prefix; unusable -> ``fallback``."""
-    text = "" if name is None else str(name)
-    text = "".join(("_" if "\ud800" <= c <= "\udfff" else c) for c in text
-                   if unicodedata.category(c) not in _STRIP_CATEGORIES and c != "\x85")
-    text = re.sub(r"[/\\:]", "_", text).lstrip(" ").rstrip(" .")
-    m = _BARE_EXT.match(text)
-    if m:
-        text = f"{fallback}.{m.group(1)}"
-    else:
-        text = text.lstrip(".").lstrip(" ")
-    if not text:
-        return fallback
-    if _RESERVED_DEVICE.match(text.split(".", 1)[0].rstrip(" ")):
-        text = "_" + text
-    return _cap_name(text) or fallback
-
-
-def _make_uniq(initial=()):
-    """Per-container name de-duplicator: case-insensitive, Unicode-normalised (NFC), first
-    spelling wins: 'Bild.png' + 'BILD.png' -> 'Bild.png', 'BILD (2).png'. Always a safe leaf."""
-    def key(n: str) -> str:
-        return unicodedata.normalize("NFC", n).casefold()
-
-    used = {key(u) for u in initial}
-
-    def uniq(name: str) -> str:
-        name = _safe_leaf_name(name, "Anhang")
-        if key(name) not in used:
-            used.add(key(name))
-            return name
-        i = 2
-        while True:
-            suffix = f" ({i})"
-            stem, ext = os.path.splitext(_cap_name(name, len(suffix)))
-            cand = f"{stem}{suffix}{ext}"
-            if key(cand) not in used:
-                break
-            i += 1
-        used.add(key(cand))
-        return cand
-    return uniq
-
-
 class _ArchiveTooLarge(ValueError):
     """Tatsächlich entpackte Archivgröße überschreitet das Limit (Bomben-Schutz).
     Eigener Typ, damit der Per-Member-Catch ihn nicht verschluckt."""
+
+
+class _InflateError(Exception):
+    """A decompressor failed mid-stream; ``partial`` is what it had inflated by then (to be charged).
+    ``__cause__`` is the original decompressor error."""
+
+    def __init__(self, partial: bytes) -> None:
+        super().__init__()
+        self.partial = partial
 
 
 class _NotAMail(Exception):
     """Non-CFB input without any RFC 822 header."""
 
 
-class _Budget:
-    """Bomb budget shared across every nesting level of one import.
-
-    Tracks actually-decoded bytes and the number of materialized members so that
-    nested containers add to the SAME running totals instead of each getting a
-    fresh cap (which would let a tree of small archives compound far past the
-    intended limit). Constructed once at the top level from the current module
-    constants (so the bomb-guard tests' monkeypatching still applies) and threaded
-    unchanged into every recursive call.
-    """
-
-    def __init__(self, max_bytes: int, max_members: int, max_depth: int,
-                 convert_member: Optional[ConvertMember] = None):
-        self.convert_member = convert_member
-        self.max_bytes = max_bytes
-        self.max_members = max_members
-        self.max_depth = max_depth
-        self.bytes = 0
-        self.members = 0
-        # Read lazily from the module (monkeypatchable) at construction, like max_bytes.
-        self.max_work = _ARCHIVE_WORK_FACTOR * max_bytes
-        self.work = 0  # total inflated/read bytes, never refunded
-
-    @property
-    def bytes_remaining(self) -> int:
-        return self.max_bytes - self.bytes
-
-    @property
-    def work_remaining(self) -> int:
-        return self.max_work - self.work
-
-    @property
-    def read_room(self) -> int:
-        """Cap for ONE read: the smaller of the byte budget and the work budget."""
-        return min(self.bytes_remaining, self.work_remaining)
-
-    @property
-    def work_bound(self) -> bool:
-        """True when the work limit (not the byte budget) is the binding one."""
-        return self.work_remaining < self.bytes_remaining
-
-    def take_work(self, n: int) -> None:
-        self.work += max(0, n)
-
-    def fits(self, n: int) -> bool:
-        return not self.would_exceed(n) and self.work + n <= self.max_work
-
-    def can_take_member(self) -> bool:
-        return self.members < self.max_members
-
-    def take_member(self) -> None:
-        self.members += 1
-
-    def would_exceed(self, n: int) -> bool:
-        return self.bytes + n > self.max_bytes
-
-    def take_bytes(self, n: int) -> None:
-        # Negative n refunds (a failed read settles to what was really inflated).
-        self.bytes = max(0, self.bytes + n)
-
-    def refund(self, charged: int) -> None:
-        """Give back what ONE member was charged (never more than that, never below 0)."""
-        self.bytes = max(0, self.bytes - max(0, charged))
-
-
 def _new_budget(convert_member: Optional[ConvertMember] = None) -> "_Budget":
     # Read the module constants at call time so monkeypatched caps take effect.
     return _Budget(_ARCHIVE_MAX_UNCOMPRESSED_BYTES, _ARCHIVE_MAX_MEMBERS, _ARCHIVE_MAX_DEPTH,
-                   convert_member)
+                   convert_member, max_work=_ARCHIVE_WORK_FACTOR * _ARCHIVE_MAX_UNCOMPRESSED_BYTES)
 
 
 def _budget_for(budget: Optional["_Budget"], convert_member: Optional[ConvertMember]) -> "_Budget":
@@ -420,11 +355,6 @@ def _check_pdf(data: io.BytesIO) -> io.BytesIO:
     return data
 
 
-class _ContainerNode(dict):
-    """Folder node that stands for a nested container member ('x.zip'); a plain dict for every
-    consumer, but never a merge target for a same-named path folder ('x.zip/a.pdf')."""
-
-
 def _extract_nested(content: bytes, name: str, depth: int, budget: "_Budget",
                     folder_depth: int = 0) -> Dict[str, Any]:
     """A member that is itself a container → recurse into it (#12).
@@ -481,142 +411,6 @@ def _member_result(content: bytes, name: str, depth: int, budget: "_Budget",
         return _not_importable(name, reason=str(e) or "Konvertierung fehlgeschlagen")
 
 
-# Guard the folder depth built from a single member path. A crafted member name
-# (zip names allow up to 64 KB) like "a/a/.../x.pdf" would otherwise spawn thousands
-# of nested folder nodes from ONE member — amplification the byte/member bomb caps
-# don't catch — and could blow the recursion limit in from_recursive_array. Beyond
-# the cap the overflow collapses back into the leaf name (no data lost, depth bounded).
-_MAX_PATH_DEPTH = 24
-
-# A bare drive-letter path segment ("C:", "d:") — dropped when building folder nodes.
-_DRIVE_SEG = re.compile(r"^[A-Za-z]:$")
-
-
-def _is_os_metadata(name: str) -> bool:
-    """macOS archive noise: the __MACOSX resource-fork tree, AppleDouble '._*' sidecars, .DS_Store."""
-    parts = [p for p in re.split(r"[/\\]+", str(name)) if p]
-    if not parts:
-        return False
-    return "__MACOSX" in parts or parts[-1].startswith("._") or parts[-1] == ".DS_Store"
-
-
-def _split_member_path(name: str, max_parts: int = _MAX_PATH_DEPTH):
-    """Split an archive member path into (folder_parts, basename). Honors both
-    POSIX and Windows separators. ``"rechnungen/2024/beleg.pdf"`` →
-    ``(["rechnungen", "2024"], "beleg.pdf")``; a bare name → ``([], name)``.
-    Folder depth is capped at ``max_parts`` (≤ ``_MAX_PATH_DEPTH``; the caller
-    lowers it when the TOTAL import depth budget runs low — overflow folds into
-    the name).
-    Traversal-style segments from a hostile member name (``.``, ``..``, a bare drive
-    letter like ``C:``) are dropped so they can't become folder nodes named ``..``;
-    the tree is in-memory only, so this is cosmetic hardening, not a path-write fix."""
-    parts = [p for p in (name or "").replace("\\", "/").split("/")
-             if p and p not in (".", "..") and not _DRIVE_SEG.match(p)]
-    if not parts:
-        # Nothing usable survived sanitizing ('..', 'C:', '') → a safe placeholder leaf so
-        # the member still imports under some name instead of vanishing.
-        return [], "_"
-    cap = max(1, min(_MAX_PATH_DEPTH, max_parts))
-    if len(parts) > cap:
-        return parts[:cap - 1], "_".join(parts[cap - 1:])
-    return parts[:-1], parts[-1]
-
-
-class _MemberNamer:
-    """Sanitizes folder/leaf names of one ZIP/TAR container and de-duplicates leaves per folder."""
-
-    def __init__(self) -> None:
-        self._per_folder: Dict[tuple, Callable[[str], str]] = {}
-        self._spelling: Dict[tuple, str] = {}  # folder path key -> first spelling wins
-
-    def name(self, raw: str, max_parts: int):
-        folders, base = _split_member_path(raw, max_parts)
-        folders = [_safe_leaf_name(f, "_") for f in folders]
-        key = tuple(unicodedata.normalize("NFC", f).casefold() for f in folders)
-        # Same NFC+casefold key as the leaf de-dup: 'A/x.pdf' + 'a/y.pdf' share ONE folder
-        # (first spelling), so leaves of one logical folder are de-duplicated together.
-        folders = [self._spelling.setdefault(key[:i + 1], f) for i, f in enumerate(folders)]
-        uniq = self._per_folder.get(key)
-        if uniq is None:
-            uniq = self._per_folder[key] = _make_uniq()
-        return folders, uniq(_safe_leaf_name(base, "_"))
-
-
-def _sibling_key(name: str) -> str:
-    return unicodedata.normalize("NFC", name).casefold()
-
-
-class _Siblings(list):
-    """Children list of one parent that indexes its names (NFC+casefold) so sibling names stay
-    unique in O(1) per insert: ``keys`` = every claimed name, ``plain`` = merge-target folders
-    (also under the name they were first requested with, after a rename)."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.keys: set = set()
-        self.plain: Dict[str, Dict[str, Any]] = {}
-
-
-def _claim_name(children: List[Dict[str, Any]], name: str, leaf: bool) -> str:
-    """A name free among the siblings (second arrival gets ' (2)'; leaves keep their extension)."""
-    keys = children.keys if isinstance(children, _Siblings) else {_sibling_key(c.get("name", "")) for c in children}
-    cand, i = name, 1
-    while _sibling_key(cand) in keys:
-        i += 1
-        if leaf:
-            stem, ext = os.path.splitext(_cap_name(name, len(f" ({i})")))
-            cand = f"{stem} ({i}){ext}"
-        else:
-            cand = f"{name} ({i})"
-    if isinstance(children, _Siblings):
-        children.keys.add(_sibling_key(cand))
-    return cand
-
-
-def _ensure_folder(children: List[Dict[str, Any]], folder_name: str) -> Dict[str, Any]:
-    """Find an existing PLAIN folder dict named ``folder_name`` in ``children`` (so siblings
-    merge under one folder), else create and append one. Nested-container nodes and leaves are
-    never merge targets: a colliding folder gets a distinct name ('x.zip (2)'), whichever of the
-    two arrived first. Returns the folder."""
-    if isinstance(children, _Siblings):
-        found = children.plain.get(_sibling_key(folder_name))
-        if found is not None:
-            return found
-        name = _claim_name(children, folder_name, False)
-        folder = {"name": name, "children": _Siblings()}
-        children.append(folder)
-        children.plain[_sibling_key(folder_name)] = folder
-        children.plain[_sibling_key(name)] = folder
-        return folder
-    name = folder_name
-    i = 1
-    while True:
-        for c in children:
-            if "children" in c and c.get("name") == name and not isinstance(c, _ContainerNode):
-                return c
-        if not any(c.get("name") == name for c in children):
-            break
-        i += 1
-        name = f"{folder_name} ({i})"
-    folder = {"name": name, "children": []}
-    children.append(folder)
-    return folder
-
-
-def _insert_by_path(root_children: List[Dict[str, Any]], folder_parts: List[str],
-                    node: Dict[str, Any]) -> None:
-    """Place ``node`` under the nested folders named by ``folder_parts`` (created /
-    merged on demand), so an archive's own subfolders become real folder nodes
-    instead of a path baked into the leaf name. The node's name is made unique among its
-    siblings (folders, containers and leaves alike)."""
-    cur = root_children
-    for part in folder_parts:
-        cur = _ensure_folder(cur, part)["children"]
-    if isinstance(cur, _Siblings):
-        node["name"] = _claim_name(cur, node["name"], "content" in node)
-    cur.append(node)
-
-
 def _declared_zip_entries(data: bytes) -> Optional[int]:
     """Total entry count declared by the End-Of-Central-Directory record (zip64 aware), read
     BEFORE ``ZipFile`` builds one ZipInfo per entry. None when no EOCD is found."""
@@ -637,6 +431,18 @@ def _declared_zip_entries(data: bytes) -> Optional[int]:
 def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], convert_member: Optional[ConvertMember] = None,
                              *, _depth: int = 0, _budget: Optional["_Budget"] = None,
                              _folder_depth: int = 0) -> List[Dict[str, Any]]:
+    """Extract a ZIP (path, bytes or file-like) into the nested member structure.
+
+    Returns the nested structure: a list of nodes, each either a leaf ``{"name", "content": io.BytesIO}`` (a PDF) or
+    a folder ``{"name", "children": [...]}``. A member that cannot be imported (unsupported, corrupt, too large)
+    becomes a folder node "<name> – nicht importierbar (<reason>)" instead of aborting the import.
+
+    ``convert_member`` is the host's converter (see :data:`ConvertMember`); without one only ``.pdf`` members pass.
+    ``_depth``, ``_budget`` and ``_folder_depth`` are internal (recursion into nested containers): leave them unset.
+
+    Raises ``ValueError`` (German message) for an invalid archive or when the whole archive exceeds the bomb caps
+    (declared or actual size, entry count, work, input size).
+    """
     result = _Siblings()
     budget = _budget_for(_budget, convert_member)
 
@@ -747,7 +553,7 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
                                 budget.take_bytes(got - reserve)
                             raise
                         if got > remaining:
-                            chunks = None
+                            chunks = []
                             if work_bound:
                                 budget.take_bytes(-reserve)  # do not drain the byte budget
                                 raise _ArchiveTooLarge(
@@ -760,7 +566,7 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
                         budget.take_bytes(got - reserve)  # settle reservation to actual size
                         charged = got
                         content = b"".join(chunks)
-                        chunks = None  # drop the pieces before the next member is read
+                        chunks = []  # drop the pieces before the next member is read
                 except _ArchiveTooLarge:
                     raise
                 except Exception as e:
@@ -768,7 +574,7 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
                     continue
                 node = _member_result(
                     content, base, _depth, budget, _folder_depth + len(folders), charged)
-                content = None  # a refunded container must not stay alive
+                content = b""  # a refunded container must not stay alive
                 _insert_by_path(result, folders, node)
     except (zipfile.BadZipFile, NotImplementedError, RecursionError) as e:
         raise ValueError("Ungültiges ZIP-Archiv") from e
@@ -817,8 +623,8 @@ def _inflate_one_stream(dec, mv, start: int, room: int):
         try:
             chunk = dec.decompress(piece, min(space, 1 << 20))
         except Exception as e:
-            e.partial = bytes(out)  # so the caller can charge what was already inflated
-            raise
+            # so the caller can charge what was already inflated
+            raise _InflateError(bytes(out)) from e
         out += chunk
         if dec.eof:
             return bytes(out), False, pos + len(piece) - len(dec.unused_data)
@@ -864,10 +670,11 @@ def _inflate_tar_stream(data: bytes, budget: "_Budget"):
             raise
         except Exception as e:
             # Charge the work already done before failing (else N corrupt .tgz inflate for free).
-            done = min(len(out) + len(getattr(e, "partial", b"")), limit)
+            partial = e.partial if isinstance(e, _InflateError) else b""
+            done = min(len(out) + len(partial), limit)
             budget.take_bytes(done)
             budget.take_work(done)
-            raise ValueError("Ungültiges TAR-Archiv") from e
+            raise ValueError("Ungültiges TAR-Archiv") from (e.__cause__ if isinstance(e, _InflateError) else e)
         out += part
         if len(out) > limit:
             # Overflow: the inflation work counts, but must not fill the BYTE budget
@@ -894,6 +701,18 @@ def _inflate_tar_stream(data: bytes, budget: "_Budget"):
 def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], convert_member: Optional[ConvertMember] = None,
                              *, _depth: int = 0, _budget: Optional["_Budget"] = None,
                              _folder_depth: int = 0) -> List[Dict[str, Any]]:
+    """Extract a TAR (also .tar.gz / .tar.bz2 / .tar.xz, incl. multi-stream) into the nested member structure.
+
+    Returns the nested structure: a list of nodes, each either a leaf ``{"name", "content": io.BytesIO}`` (a PDF) or
+    a folder ``{"name", "children": [...]}``. A member that cannot be imported (unsupported, corrupt, too large)
+    becomes a folder node "<name> – nicht importierbar (<reason>)" instead of aborting the import.
+
+    ``convert_member`` is the host's converter (see :data:`ConvertMember`); without one only ``.pdf`` members pass.
+    ``_depth``, ``_budget`` and ``_folder_depth`` are internal (recursion into nested containers): leave them unset.
+
+    Raises ``ValueError`` (German message) for an invalid archive or when the whole archive exceeds the bomb caps.
+    Links become "Verknüpfung" stubs and are never followed.
+    """
     import tarfile
     result = _Siblings()
     budget = _budget_for(_budget, convert_member)
@@ -990,7 +809,7 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
                     budget.take_work(charged)  # covered part was counted with the stream
                     node = _member_result(
                         content, base, _depth, budget, _folder_depth + len(folders), charged)
-                    content = None
+                    content = b""
                     _insert_by_path(result, folders, node)
                 except _ArchiveTooLarge:
                     raise
@@ -1059,6 +878,18 @@ def _scan_eml_bytes(data: bytes) -> None:
 def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], convert_member: Optional[ConvertMember] = None,
                                *, _depth: int = 0, _budget: Optional["_Budget"] = None,
                                _folder_depth: int = 0) -> List[Dict[str, Any]]:
+    """Extract an .eml (RFC 822) or Outlook .msg into the nested member structure: the body first, then attachments.
+
+    Returns the nested structure: a list of nodes, each either a leaf ``{"name", "content": io.BytesIO}`` (a PDF) or
+    a folder ``{"name", "children": [...]}``. A member that cannot be imported (unsupported, corrupt, too large)
+    becomes a folder node "<name> – nicht importierbar (<reason>)" instead of aborting the import.
+
+    ``convert_member`` is the host's converter (see :data:`ConvertMember`); without one only ``.pdf`` members pass.
+    ``_depth``, ``_budget`` and ``_folder_depth`` are internal (recursion into nested containers): leave them unset.
+
+    Raises ``ValueError`` (German message) for unreadable input or when a header/part limit is exceeded;
+    .msg needs the optional packages olefile and compressed-rtf.
+    """
     budget = _budget_for(_budget, convert_member)
 
     def _build_base_name(subject: Optional[str], date) -> str:
@@ -1226,7 +1057,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
             if body_part:
                 # Declared charset decoded STRICTLY (get_content() would silently
                 # replace bad bytes); else strict utf-8, else cp1252.
-                raw = body_part.get_payload(decode=True) or b""
+                raw: Any = body_part.get_payload(decode=True) or b""
                 try:
                     body_content = raw.decode(body_part.get_content_charset() or "us-ascii")
                 except (LookupError, UnicodeError, TypeError):

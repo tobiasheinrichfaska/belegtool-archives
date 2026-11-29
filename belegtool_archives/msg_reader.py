@@ -17,7 +17,7 @@ import datetime as _dt
 import html as _html
 import io
 import struct
-from typing import Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 try:  # optional extra "msg": without it .msg degrades to "nicht importierbar"
     import olefile
@@ -60,6 +60,14 @@ class MsgTooLarge(MsgError):
     """A stream is larger than the caller allows."""
 
 
+class _RtfOverflow(MsgTooLarge):
+    """The RTF decoder ran and hit its output cap after ``decoded`` bytes (work a caller may charge)."""
+
+    def __init__(self, message: str, decoded: int) -> None:
+        super().__init__(message)
+        self.decoded = decoded
+
+
 # LZFu dictionary preset of MS-OXRTFCP 2.1.3.1 (the 207 bytes before the first free slot); same as compressed_rtf.
 _LZFU_INIT_DICT = (b'{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\fnil \\froman \\fswiss \\fmodern \\fscript \\fdecor '
                    b'MS Sans SerifSymbolArialTimes New RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par \\pard\\plain\\f0'
@@ -69,9 +77,7 @@ _LZFU_DICT_SIZE = 4096
 
 def _rtf_overflow(decoded: int) -> MsgTooLarge:
     """The decoder hit its output cap after ``decoded`` bytes: that is the work a caller may charge."""
-    err = MsgTooLarge("RTF größer als erlaubt")
-    err.decoded = decoded
-    return err
+    return _RtfOverflow("RTF größer als erlaubt", decoded)
 
 
 def _lzfu_decompress(data: bytes, cap: int) -> bytes:
@@ -142,7 +148,7 @@ def _codec_for(codepage: int) -> str:
 def _parse_props(stream: Optional[bytes], header: int) -> dict:
     """{(tag_id, prop_type): 8 value bytes} of a ``__properties_version1.0`` stream (fixed-size values only
     are interpreted; variable-length ones live in their own ``__substg1.0_`` streams)."""
-    props = {}
+    props: dict = {}
     if not stream:
         return props
     for n, off in enumerate(range(header, len(stream) - 15, 16)):
@@ -207,7 +213,7 @@ class MsgAttachment:
         """Long file name, else 8.3 name (same priority as before; may be empty)."""
         return self.long_name or self.short_name or ""
 
-    def read(self, cap: Optional[int] = None) -> bytes:
+    def read(self, cap: Optional[int] = None) -> Optional[bytes]:
         """Bytes of a ``data`` attachment; raises :class:`MsgTooLarge` (without loading) above ``cap``."""
         return self._owner._stream_path(self._path + ["__substg1.0_37010102"], cap=cap)
 
@@ -223,8 +229,8 @@ class MsgMessage:
         self._ole = ole
         self._prefix = prefix
         self._parent = parent
-        self._depth = 0 if parent is None else parent._depth + 1
-        self._cache = {}
+        self._depth: int = 0 if parent is None else parent._depth + 1
+        self._cache: Dict[str, Any] = {}
         header = 32 if parent is None else 24
         self._props = _parse_props(self._stream_path(prefix + ["__properties_version1.0"], cap=MAX_PROPS_BYTES), header)
         if not self._props and not ole.exists(prefix + ["__properties_version1.0"]):
@@ -243,7 +249,7 @@ class MsgMessage:
             raise MsgError("Stream abgeschnitten")
         return data
 
-    def _body_cap(self, default: Optional[int] = None) -> Optional[int]:
+    def _body_cap(self, default: Optional[int] = None) -> int:
         """Cap for one body read: the caller's ``main_body(cap=...)`` if given (never above the constant)."""
         default = MAX_BODY_BYTES if default is None else default
         override = self._cache.get("_cap")
@@ -344,7 +350,7 @@ class MsgMessage:
                     value = _lzfu_decompress(raw, self._body_cap(MAX_RTF_OUTPUT_BYTES))
             except MsgTooLarge as e:
                 too_large = True
-                decoded = getattr(e, "decoded", 0)    # only a decoder that ran and hit the cap has decoded anything
+                decoded = e.decoded if isinstance(e, _RtfOverflow) else 0    # only a decoder that ran and hit the cap has decoded anything
             except Exception:                         # bad CRC / truncated container: body just absent
                 value = None
             outcomes[key] = (value, too_large, decoded)
@@ -448,14 +454,14 @@ class MsgMessage:
             for kind in ("html", "text", "rtf"):
                 try:
                     if kind == "html":
-                        body = self.html_body
-                        found = (".html", body) if body else None
+                        html_b = self.html_body
+                        found = (".html", html_b) if html_b else None
                     elif kind == "text":
-                        body = self.text_body
-                        found = (".txt", body.encode("utf-8")) if body else None
+                        text_b = self.text_body
+                        found = (".txt", text_b.encode("utf-8")) if text_b else None
                     else:
-                        body = self.rtf_body
-                        found = (".rtf", body) if body else None
+                        rtf_b = self.rtf_body
+                        found = (".rtf", rtf_b) if rtf_b else None
                     if found:
                         # Results are cached by name, not by cap: enforce the caller's cap on every return.
                         if cap is not None and len(found[1]) > cap:
