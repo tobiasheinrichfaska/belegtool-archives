@@ -107,8 +107,9 @@ For hosts that inject `convert_member`:
   Leaf names never contain `/`, `\` or `:`.
 - **Folder depth:** a member path creates at most 24 folder levels. Beyond that the remaining segments are joined with `_` into the leaf
   name. The total folder depth of one import, counting container nesting and member paths together, is capped at 120.
-- **EML/MSG leaf names** (mail subjects, attachment names): a single leaf name. `\`, `/` and `:` become `_`, control and format characters
-  are removed, and the result is at most 150 characters. A subject time `09:15:00` therefore appears as `09_15_00`. For attachment names
+- **EML/MSG leaf names**: a single leaf name, control and format characters are removed, at most 150 characters. In the name built from
+  subject and date (the mail body entry), `:` and `/` become `-` exactly as in 0.1.0, so a subject time `09:15:00` still appears as
+  `09-15-00`; a backslash becomes `_`. In attachment names `\`, `/` and `:` become `_`. For attachment names
   the email parser unescapes quoted-string backslashes first (a header `filename="a\\b.pdf"` is read as `a\b.pdf`), and that backslash
   then becomes `_` too.
 - **Duplicates:** names that clash inside one folder get ` (2)`, ` (3)`, ... before the extension. Comparison is case-insensitive and
@@ -230,7 +231,8 @@ The version is `0.1.0` (`pyproject.toml`, `belegtool_archives/__init__.py`). It 
 no separate changelog file yet. These changes alter results compared with imports made by the 0.1.0-era code:
 
 - **Name sanitizing:** EML/MSG leaf names and ZIP/TAR folder and leaf names are sanitized as described under [Naming](#naming). Mail body
-  names change, for example `09:15:00` becomes `09_15_00`. Hosts that match imported items by name must account for this.
+  names are unchanged compared with 0.1.0 (`:` and `/` still become `-`). Attachment names change where they contained `:`, `/` or `\`
+  (now `_`), and duplicates get ` (2)` suffixes. Hosts that match imported items by name must account for this.
 - **Code page:** ANSI `.msg` strings are decoded as Windows-1252. The extract-msg path used ISO-8859-15, which maps bytes 0x80-0x9F to
   control characters instead of quotes or the euro sign.
 

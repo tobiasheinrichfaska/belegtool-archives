@@ -897,7 +897,10 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
         if hasattr(date, 'strftime'):
             date = date.strftime("%Y-%m-%d")
         date = str(date or "").strip()
-        return _safe_leaf_name(f"{subject} {date}", "Mail")
+        # ':' and '/' become '-' exactly as in 0.1.0, so mail names stay stable for hosts;
+        # everything else (backslash, control/bidi characters, device names, length) is left
+        # to the sanitizer.
+        return _safe_leaf_name(f"{subject} {date}".replace(":", "-").replace("/", "-"), "Mail")
 
     def _convert_mail_body(content: Union[str, bytes], filename: str) -> Dict[str, Any]:
         try:

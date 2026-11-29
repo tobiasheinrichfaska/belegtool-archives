@@ -214,7 +214,7 @@ def test_eml_attachment_names_are_single_safe_leaves(fn):
 
 def test_eml_subject_with_nul_backslash_and_long():
     out = archives.extract_email_to_structure(_eml_with("f.pdf", subject="a\x00b\\c:d/e"))
-    assert out[0]["name"].startswith("ab_c_d_e") and ".." not in out[0]["name"]
+    assert out[0]["name"].startswith("ab_c-d-e") and ".." not in out[0]["name"]
     out = archives.extract_email_to_structure(_eml_with("f.pdf", subject="S" * 400))
     assert len(out[0]["name"]) <= 150 and (out[0]["name"].endswith(".html") or out[0]["name"].endswith(".txt"))
 

@@ -84,7 +84,7 @@ def test_missing_subject_is_called_email():
 
 
 def test_subject_is_sanitised_for_a_file_name():
-    assert names(msg("AW: a/b", "x", sent=SENT)) == ["AW_ a_b 2026-11-25.html"]
+    assert names(msg("AW: a/b", "x", sent=SENT)) == ["AW- a-b 2026-11-25.html"]
 
 
 def test_no_body_at_all_is_not_importable():
