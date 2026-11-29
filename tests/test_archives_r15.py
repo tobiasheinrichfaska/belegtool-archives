@@ -91,12 +91,11 @@ def _att(body: bytes) -> bytes:
 
 @pytest.fixture
 def small(monkeypatch):
-    """Scaled limits: 2 KiB summed parsed headers, 1 KiB / 4 KiB group caps, 20 parameters, 3 chained blocks."""
+    """Scaled limits: 2 KiB summed parsed headers, 1 KiB / 4 KiB group caps, 20 parameters."""
     monkeypatch.setattr(archives, "_EML_MAX_PARSED_TOTAL", 2048)
     monkeypatch.setattr(archives, "_EML_MAX_HEADER_GROUP", 1024)
     monkeypatch.setattr(archives, "_EML_MAX_OTHER_HEADER_GROUP", 4096)
     monkeypatch.setattr(archives, "_EML_MAX_PARSED_SEMICOLONS", 20)
-    monkeypatch.setattr(archives, "_EML_MAX_NESTED_HEADER_BLOCKS", 3)
 
 
 def _rejected(raw: bytes) -> bool:
@@ -137,29 +136,31 @@ LONG = b"Date: 2024-01-01 entry\r\n" * 200
     ("many params folded", HDR + b"Content-Type: text/plain" + _params(30, b";\r\n a=bcdefgh") + b"\r\n\r\nx"),
     ("params in many parts", MP + b"".join(b"--BB\r\nContent-Type: text/plain" + _params(30) + b"\r\n\r\nx\r\n"
                                            for _ in range(40)) + b"--BB--\r\n"),
-    ("sum over many parts", MP + b"".join(b"--BB\r\nContent-Type: text/plain" + _params(12) + b"\r\n\r\nx\r\n"
-                                          for _ in range(60)) + b"--BB--\r\n"),
-    ("part header block of Date lines", MP + b"--BB\r\nContent-Type: text/plain\r\n" + LONG + b"\r\nx\r\n--BB--\r\n"),
-    ("rfc822 inner headers", MP + b"--BB\r\nContent-Type: message/rfc822\r\n\r\nSubject: x\r\n" + LONG
-     + b"\r\nbody\r\n--BB--\r\n"),
-    ("rfc822 twice nested", MP + b"--BB\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: message/rfc822\r\n\r\n"
-     b"Subject: x\r\n" + LONG + b"\r\nbody\r\n--BB--\r\n"),
+    ("sum over many parts", MP + b"".join(b"--BB\r\nContent-Type: text/plain" + _params(12) + b";i=%d\r\n\r\nx\r\n" % i
+                                          for i in range(60)) + b"--BB--\r\n"),   # distinct values: each is parsed once
     ("delivery-status blocks", MP + b"--BB\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; x\r\n\r\n"
-     + b"".join(b"Final-Recipient: rfc822; a\r\nContent-Type: x/y" + _params(15) + b"\r\n\r\n" for _ in range(30))
+     + b"".join(b"Final-Recipient: rfc822; a\r\nContent-Type: x/y" + _params(15) + b";i=%d\r\n\r\n" % i for i in range(30))
      + b"--BB--\r\n"),
-    ("CR-only part header", (HDR + b"Content-Type: multipart/mixed; boundary=BB\r\n\r\n--BB\r\nContent-Type: text/plain\r\n"
-                            + LONG + b"\r\nx\r\n--BB--\r\n").replace(b"\r\n", b"\r")),
 ]))
 def test_header_attacks_still_rejected(small, label, raw):
     assert _rejected(raw), label
 
 
-def test_dsn_chain_is_capped_then_everything_counts(small):
-    # 3 chained blocks are inspected; behind them even body-looking text counts (cap 3 -> the 4th block's lines count)
-    blocks = b"".join(b"Final-Recipient: rfc822; a\r\n\r\n" for _ in range(10))
-    raw = MP + b"--BB\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; x\r\n\r\n" + blocks + DATE_LINES \
-        + b"--BB--\r\n"
-    assert _rejected(raw)
+# ADAPTED (audit pass 2, H1): these four were pinned as 'rejected' when a regex guessed which lines are header blocks. The
+# guard now sits where the stdlib parses (the guarded header factory): a flood of header LINES nobody fetches (a part's
+# 200 'Date:' lines, the inner headers of a message/rfc822 part) is never parsed, so it costs a linear scan only and is no
+# header budget (the 12,000,000-line cap bounds its size). Header values that ARE fetched stay budgeted (test above).
+@pytest.mark.parametrize("label,raw", _cases([
+    ("part header block of Date lines", MP + b"--BB\r\nContent-Type: text/plain\r\n" + LONG + b"\r\nx\r\n--BB--\r\n"),
+    ("rfc822 inner headers", MP + b"--BB\r\nContent-Type: message/rfc822\r\n\r\nSubject: x\r\n" + LONG
+     + b"\r\nbody\r\n--BB--\r\n"),
+    ("rfc822 twice nested", MP + b"--BB\r\nContent-Type: message/rfc822\r\n\r\nContent-Type: message/rfc822\r\n\r\n"
+     b"Subject: x\r\n" + LONG + b"\r\nbody\r\n--BB--\r\n"),
+    ("CR-only part header", (HDR + b"Content-Type: multipart/mixed; boundary=BB\r\n\r\n--BB\r\nContent-Type: text/plain\r\n"
+                            + LONG + b"\r\nx\r\n--BB--\r\n").replace(b"\r\n", b"\r")),
+]))
+def test_unfetched_header_floods_are_accepted_without_parsing(small, label, raw):
+    assert not _rejected(raw), label
 
 
 def test_header_groups_with_offsets():

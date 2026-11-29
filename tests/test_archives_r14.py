@@ -344,15 +344,20 @@ def test_real_path_depth_limit_23_folders_plus_leaf():
     assert _depth_of(tree) - 1 == 23  # folder levels and _names(tree)[-1] == "d23_x.pdf"
 
 
-def _parsed_groups(total: int, each: int = 60 * 1024) -> bytes:
-    """Content-Type groups (no ';', each below the 64 KiB group cap) whose sizes add up to exactly ``total``."""
+def _parsed_values(total: int, each: int = 60 * 1024):
+    """Distinct Content-Type values (no ';', each below the 64 KiB group cap) whose sizes add up to exactly ``total``."""
     sizes = [each] * (total // each) + ([total % each] if total % each else [])
-    return b"\r\n".join(b"Content-Type: " + b"a" * (s - len(b"Content-Type: ")) for s in sizes) + b"\r\n\r\nbody"
+    return [("%06d" % i) + "a" * (sz - 6) for i, sz in enumerate(sizes)]
 
 
 def test_real_parsed_header_total_just_under_passes_and_just_over_is_rejected():
+    # The total is counted where the stdlib parses (the per-mail guarded header factory), not in a raw pre-scan.
     limit = archives._EML_MAX_PARSED_TOTAL
     assert limit == 2 * 1024 * 1024
-    assert archives._scan_eml_bytes(_parsed_groups(limit)) is None          # exactly at the limit: accepted
+    reg = archives._GuardedHeaderRegistry()
+    for v in _parsed_values(limit):
+        reg("Content-Type", v)                                               # exactly at the limit: accepted
+    reg = archives._GuardedHeaderRegistry()
     with pytest.raises(ValueError, match="zu viele Kopfzeilen mit strukturierten Feldern"):
-        archives._scan_eml_bytes(_parsed_groups(limit + 1))
+        for v in _parsed_values(limit + 1):
+            reg("Content-Type", v)

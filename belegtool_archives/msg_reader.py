@@ -387,9 +387,17 @@ class MsgMessage:
                 # An RTF without \ansicpg takes the message's code page, not cp1252.
                 self._cache["deencap"] = (rtf_deencap.deencapsulate(rtf, default_cp=self._message_codepage)
                                           if rtf else None)
+            except rtf_deencap.RtfTooComplex:
+                self._cache["deencap"] = None
+                self._cache["rtf_too_complex"] = True     # refused for its size, not "not encapsulated"
             except Exception:
                 self._cache["deencap"] = None
         return self._cache["deencap"]
+
+    def rtf_too_complex(self) -> bool:
+        """True when the RTF body was refused by the de-encapsulation's complexity cap (so ``main_body`` can only
+        offer it raw). Meaningful after ``main_body``/``html_body``/``text_body`` ran."""
+        return bool(self._cache.get("rtf_too_complex"))
 
     @property
     def text_body(self) -> Optional[str]:

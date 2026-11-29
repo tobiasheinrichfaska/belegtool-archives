@@ -81,6 +81,8 @@ INVARIANTS
 * A refund never exceeds the charge it reverses (``refund`` is given the member's own
   charge and clamps at 0), and only a member that opened as a real container is refunded.
 * ``read_room`` = min(bytes_remaining, work_remaining) caps every single read.
+* The multi-stream tar loop re-evaluates its room per stream (what it inflated is charged only at the end, so it counts as
+  spoken for): ``work`` never ends above ``max_work`` through it; the work-limit error is raised before it would.
 """
 
 from typing import Callable, Optional, Union

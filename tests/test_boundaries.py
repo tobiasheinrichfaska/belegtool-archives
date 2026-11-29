@@ -310,7 +310,7 @@ def test_truncated_tar_stream_charges_work_so_siblings_degrade(caps):
     plain = b"\0" * 9000
     truncated = gzip.compress(plain, mtime=0)[:-8]  # cut the CRC/ISIZE trailer
     g = len(truncated)
-    caps(max_bytes=9000 + g + 600, work_factor=1)
+    caps(max_bytes=9000 + g + 1024, work_factor=1)  # work: g + 1024 (stream) + 9000 spends it exactly (never beyond)
     outer = _zip([("cut.tgz", truncated), ("b.pdf", _pdf(300))], method=zipfile.ZIP_STORED)
     tree = archives.extract_zip_to_structure(outer, **KW)
     assert "unvollständig" in _find_prefix(tree, "cut.tgz")["name"]
@@ -347,26 +347,35 @@ def test_input_of_exactly_the_cap_is_accepted_and_cap_plus_one_refused(caps, tmp
 
 # ---------------------------------------------------------------- #23 / #24 e-mail header budgets
 
-def _two_groups(total: int) -> bytes:
-    """Subject + Date header groups whose sizes add up to exactly ``total`` bytes."""
-    n1 = (total - 9 - 6) // 2
-    n2 = total - 9 - 6 - n1
-    return b"Subject: " + b"a" * n1 + b"\r\nDate: " + b"b" * n2 + b"\r\n\r\nbody\r\n"
+def _two_values(total: int):
+    """Subject + Date header VALUES whose sizes add up to exactly ``total`` characters."""
+    n1 = total // 2
+    return "a" * n1, "b" * (total - n1)
 
 
 def test_parsed_header_groups_totalling_exactly_the_budget_pass_and_one_more_is_refused(monkeypatch):
-    """The summed size of all parsed header groups may equal _EML_MAX_PARSED_TOTAL; one byte more is refused."""
+    """The summed size of all parsed header values may equal _EML_MAX_PARSED_TOTAL; one byte more is refused (counted by
+    the per-mail guarded header factory, where the stdlib parses)."""
     monkeypatch.setattr(archives, "_EML_MAX_PARSED_TOTAL", 100)
-    archives._scan_eml_bytes(_two_groups(100))
+    subject, date = _two_values(100)
+    reg = archives._GuardedHeaderRegistry()
+    reg("Subject", subject)
+    reg("Date", date)
+    subject, date = _two_values(101)
+    reg = archives._GuardedHeaderRegistry()
+    reg("Subject", subject)
     with pytest.raises(ValueError, match="zu viele Kopfzeilen"):
-        archives._scan_eml_bytes(_two_groups(101))
+        reg("Date", date)
+    raw = b"Subject: " + subject.encode() + b"\r\nDate: " + date.encode() + b"\r\n\r\nbody\r\n"
+    with pytest.raises(ValueError, match="zu viele Kopfzeilen"):          # end to end: both headers are read
+        archives.extract_email_to_structure(raw)
 
 
 def test_content_type_with_exactly_the_semicolon_cap_passes_and_one_more_is_refused():
     """A parsed header group may carry exactly _EML_MAX_PARSED_SEMICOLONS (200) ';' parameters; 201 are refused."""
     cap = archives._EML_MAX_PARSED_SEMICOLONS
     ok = b"Content-Type: text/plain" + b";a=b" * cap + b"\r\n\r\nbody\r\n"
-    archives._scan_eml_bytes(ok)
+    archives.extract_email_to_structure(ok)
     bad = b"Content-Type: text/plain" + b";a=b" * (cap + 1) + b"\r\n\r\nbody\r\n"
     with pytest.raises(ValueError, match="zu vielen Parametern"):
-        archives._scan_eml_bytes(bad)
+        archives.extract_email_to_structure(bad)

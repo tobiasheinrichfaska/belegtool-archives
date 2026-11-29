@@ -23,18 +23,22 @@ def test_many_parts_with_thousands_of_params_are_rejected():
     ctype = b"Content-Type: text/plain" + b";a=b" * 13000
     assert len(ctype) < 64 * 1024  # under the per-group cap on its own
     with pytest.raises(ValueError):
-        archives._scan_eml_bytes(_mail([ctype] * 40))
+        archives.extract_email_to_structure(_mail([ctype] * 40))
     with pytest.raises(ValueError):
-        archives._scan_eml_bytes(_mail([ctype]))  # a single one is over the parameter cap already
+        archives.extract_email_to_structure(_mail([ctype]))  # a single one is over the parameter cap already
 
 
-def test_total_parsed_header_budget_rejects_many_moderate_groups():
-    # each group: 150 params (legal), ~1 KiB; enough parts to pass 2 MiB in total
-    ctype = b"Content-Type: text/plain" + b";a=b" * 150
-    n = archives._EML_MAX_PARSED_TOTAL // len(ctype) + 10
-    with pytest.raises(ValueError):
-        archives._scan_eml_bytes(_mail([ctype] * n))
-    archives._scan_eml_bytes(_mail([ctype] * 100))  # well below the budget
+def test_total_parsed_header_budget_rejects_many_moderate_groups(monkeypatch):
+    # each group: 150 params (legal), ~1 KiB; enough DISTINCT parts to pass 2 MiB in total (the guarded factory parses,
+    # and counts, a value once: identical values are not summed up again, see test_archives_r16)
+    monkeypatch.setattr(archives, "_EML_MAX_PARSED_TOTAL", 32 * 1024)  # scaled: 2 MiB would be ~2000 parts of parse time
+
+    def ctype(i):
+        return b"Content-Type: text/plain" + b";a=b" * 150 + b";i=%d" % i
+    n = archives._EML_MAX_PARSED_TOTAL // len(ctype(0)) + 10   # more than enough: each ';' counts 32 extra
+    with pytest.raises(ValueError, match="strukturierten Feldern"):
+        archives.extract_email_to_structure(_mail([ctype(i) for i in range(n)]))
+    archives.extract_email_to_structure(_mail([ctype(i) for i in range(3)]))  # well below the budget (a ';' costs 32 bytes extra)
 
 
 def test_rfc2231_continuations_and_long_encoded_filename_pass():

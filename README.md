@@ -102,7 +102,9 @@ For hosts that inject `convert_member`:
   these.
 - **Output buffer:** the converter may return `bytes`, a `bytearray`/`memoryview`, an `io.BytesIO` or another binary file object. The leaf's
   `content` is always a plain `io.BytesIO` positioned at 0: a plain `BytesIO` is rewound in place (a converter that wrote into a `BytesIO` and
-  returned it without `seek(0)` is fine), anything else is copied (file objects are read from their start).
+  returned it without `seek(0)` is fine), anything else is copied (file objects are read from their start). An output that cannot be
+  turned into such a buffer (a closed `BytesIO`, an unreadable file object, an object without a buffer interface) gives the fixed reason
+  `Converter-Ausgabe ungültig`; an exception raised by the converter itself keeps its own reason.
 - **Top-level input:** capped at 1000 MB, twice the byte cap. A larger container is rejected with `ValueError('Container zu groß ...')`
   before it is parsed. The input is read fully into memory, so enforce your own upload limit before calling any `extract_*` function.
 
@@ -162,9 +164,13 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
   mail is not read. `Weitere Einträge` (ZIP/TAR) appears only when the SHARED budget runs out inside a nested container. A top-level ZIP or TAR
   with more than 500 entries is refused as a whole (`ValueError`, see [Error messages](#error-messages)).
 - `MIME-Struktur` with reason `MIME-Struktur nicht lesbar`: the mail declares `multipart/*` but the boundary is unusable (missing, empty,
-  unquoted special characters, not present in the body). The raw text is imported as the body (`.txt`) and this stub is added; it counts as
+  wrong, an RFC-valid token the parser does not read unquoted such as `B1X'`) **and** it cannot be recovered (see
+  *Boundary recovery* below). The raw text is imported as the body (`.txt`) and this stub is added; it counts as
   a member. A nested part with the same defect becomes the stub `Anhang – nicht importierbar (MIME-Struktur nicht lesbar)`. A truncated
   multipart without its closing delimiter is still read normally.
+- `<mail name>.rtf` with reason `RTF zu komplex` (MSG): the message has no HTML or plain-text body, and its encapsulated RTF was refused for
+  its number of braces and control words (more than 2 000 000). The raw RTF is NOT handed to the converter. The stub counts as a member.
+  When a text or HTML body exists, that body is imported instead (no stub).
 - `zu tief verschachtelt`: the nesting limit or the total folder-depth limit is reached, and the container is not opened.
 - `Anhang.ics` with reason `Kalendereintrag` and `Anhang.vcf` with reason `Kontakt (vCard)`: nameless calendar or vCard parts WITHOUT an
   attachment disposition (with one they are leaves `Anhang.ics` / `Anhang.vcf`). Other nameless text parts get the reason `kein Dateiname`.
@@ -190,27 +196,46 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
 - MSG: if the HTML or RTF body is too large for the remaining budget, the plain text is used instead. The same holds for an
   encapsulated RTF with more than 2 000 000 braces and control words (decoding costs about 1 microsecond each): it is not unwrapped.
 
-**EML pre-scan limits:** checked on the raw bytes before the MIME tree is built. A mail that exceeds one of them fails as a whole: a
+**EML limits:** the first three are checked on the raw bytes before the MIME tree is built, the guarded header factory below while it is built. A mail that exceeds one of them fails as a whole: a
 top-level `.eml` raises `ValueError`, and a nested one becomes a stub carrying that message.
 
 - more than 20 times the member limit (10 000) lines that start with `--` (MIME boundaries);
 - more than 12 000 000 lines in the whole mail (`\n`, `\r` and `\r\n` each count as one): parsing memory grows with the line count
   (about 70 to 100 bytes per line), so a body of tiny lines needs far more memory than its size. A 500 MB attachment as 76-column base64
-  has about 8.9 million lines and passes;
+  has about 8.9 million lines and passes. The cap is a ceiling, not a typical cost: a mail just below it (tiny lines) can still need about
+  0.8 to 1 GB of resident memory (70 to 90 bytes per line), so size the hosts for that peak;
 - a header group longer than its limit. A header group is a line that starts like a header field (`Name:`) plus all following lines that
   start with a space or tab, however the value is folded. The limit depends on the field name: 64 KiB for the fields the importer parses
   itself (names starting with `Content-`, plus `MIME-Version`, `Subject`, `Date`, `Message-ID`), 1 MiB for every other field (long
   `To:`/`Cc:` lists, `References:`, `X-` headers). Body text is only affected when a line there looks like a header field and is longer
   than its limit together with its continuation lines (for example a minified 190 KB line that starts with `Note:` is judged by the
   1 MiB rule). Long pretty-printed bodies and CSV bodies with many short lines pass.
-- the two budgets below apply to header blocks only (the message headers, the headers after every `--` line, and the headers of an
-  embedded `message/...` part); body text, attachments and pasted mbox text are not counted, however many `Date:`-like lines they hold.
-  The 64 KiB / 1 MiB size limits above apply everywhere;
-- a header group of a field the importer parses itself (same names as above) with more than 200 `;` characters (legitimate
-  `Content-Type`/`Content-Disposition` values have fewer than 20; an RFC 2231 filename split into 31 pieces has 31). The standard
-  library parses parameter lists in quadratic time, so the size limit alone does not bound the total cost over many parts;
-- more than 2 MiB of header groups of those parsed fields in all header blocks of the message (all parts together). Address lists and other
-  unparsed fields (`To:`, `Cc:`, `References:`, `X-`) are not counted here.
+
+**Guarded header factory** (the parameter and total budgets): the standard library parses structured header values lazily and in
+quadratic time (parameter lists, folded values), and it does so wherever it reads a header: for every part while it builds the tree
+(`multipart/digest` sub-parts, `message/rfc822`, `message/partial`, `message/global`, `message/news`, delivery-status chains ...), and
+again when the importer asks for a file name or type. Instead of guessing where header blocks are, every mail is parsed with its own
+header factory that checks a value **before** the standard library parses it. For the fields the importer parses itself (`Content-*`,
+`MIME-Version`, `Subject`, `Date`, `Message-ID`):
+
+- a value with more than 200 `;` characters is refused (legitimate `Content-Type`/`Content-Disposition` values have fewer than 20; an
+  RFC 2231 filename split into 31 pieces has 31), and so is a value longer than 64 KiB;
+- all parsed values of one mail together may add up to 2 MiB, counted as the value's length plus 32 per `;` (the cost is per parameter, not per
+  byte: this keeps the budget at a few seconds of parse time). A value is parsed, and counted, once: the same value again (every part
+  of a mail with `Content-Type: text/plain; charset=utf-8`) costs nothing;
+- every other field (`To:`, `Cc:`, `References:`, `X-`) only has the 1 MiB size limit above.
+
+A header line that nobody reads is never parsed and is not counted (a flood of 100 000 `Date:` lines in a part's header block costs a
+linear scan only; the line cap above bounds its size). Text bodies, attachments and pasted mbox text can hold any number of
+`Date:`-like lines. A violation raises the same `ValueError` as the pre-scan limits (top-level `.eml`) or becomes the stub's reason
+(nested `.eml`); the texts are in [Error messages](#error-messages).
+
+**Boundary recovery:** a `multipart/*` whose declared boundary is missing, empty, wrong, or a valid token the standard library does not
+read unquoted (`boundary=B1X'`, `boundary=B=1`) is not split by the parser. The importer then looks in the raw body for the first line
+that is `--` followed by 1 to 70 boundary characters (`[0-9A-Za-z'()+_,./:=?-]`, nothing else on the line; a trailing `--`, the closing
+delimiter, is removed), sets that as the boundary and parses the part again. If this yields at least one part, the mail is imported
+normally and **no stub is added**. Otherwise the old behaviour stays (raw text as body plus the `MIME-Struktur nicht lesbar` stub). Each part
+is tried once, at most 50 parts per mail, and together the re-parsed parts may not exceed about twice the size of the mail.
 
 **Other notes:**
 
@@ -220,7 +245,9 @@ top-level `.eml` raises `ValueError`, and a nested one becomes a stub carrying t
   data stream is readable.
 - Tar: data after the first end-of-archive marker (a second tar appended, a tar + NUL block + tar) is not parsed. It shows up as the stub
   `<Weitere Daten nach Archivende> – nicht importierbar (ignoriert)`; a pure NUL tail (block padding) does not. The same holds for a
-  compressed tar: non-NUL bytes behind the last gzip/bzip2/xz stream give that stub, NUL padding does not.
+  compressed tar: non-NUL bytes behind the last gzip/bzip2/xz stream give that stub, NUL padding does not. The xz stream padding the .xz format
+  allows between streams (NUL bytes, a multiple of four) is skipped, so later streams are read; padding of another length, or padding followed by
+  anything but an xz stream, keeps the old behaviour (stub). An empty first stream of any of the three types is accepted.
 - MSG attachments: the MIME tag (`PR_ATTACH_MIME_TAG`, 0x370E) is used like the content type of an EML part, so `Rechnung` with MIME
   `application/pdf` becomes `Rechnung.pdf` and `x.dat` with `application/zip` is opened.
 - Paths: a path argument must be a regular file (`ValueError('Pfad ist keine reguläre Datei')` for a FIFO or device); a missing file or a
@@ -297,6 +324,9 @@ no separate changelog file yet. These changes alter results compared with import
 - **Name sanitizing:** EML/MSG leaf names and ZIP/TAR folder and leaf names are sanitized as described under [Naming](#naming). Mail body
   names are unchanged compared with 0.1.0 (`:` and `/` still become `-`). Attachment names change where they contained `:`, `/` or `\`
   (now `_`), and duplicates get ` (2)` suffixes. Hosts that match imported items by name must account for this.
+- **EML header limits (audit pass 2):** the parameter and total limits are enforced by a per-mail header factory where the parser parses (see
+  *Guarded header factory*), no longer by a pre-scan of guessed header blocks; a `multipart/*` with a wrong boundary is now recovered instead
+  of imported as raw text; an RTF-only `.msg` whose RTF is too complex becomes the stub `RTF zu komplex`; xz stream padding is accepted.
 - **Code page:** ANSI `.msg` strings are decoded as Windows-1252. The extract-msg path used ISO-8859-15, which maps bytes 0x80-0x9F to
   control characters instead of quotes or the euro sign.
 
