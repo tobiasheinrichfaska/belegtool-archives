@@ -903,14 +903,15 @@ def _filename_of(part) -> Optional[str]:
             if raw is not None and len(raw) <= _MAX_HEADER_BYTES and not _param_hazard(raw):   # absurd/hazardous: no name
                 probe[header] = raw
         for header, key in (("content-disposition", "filename"), ("content-type", "name")):
-            for k, v in probe.get_params(header=header) or []:
-                if k.lower() != key:
-                    continue
+            values = [v for k, v in (probe.get_params(header=header) or []) if k.lower() == key]
+            values.sort(key=lambda v: not isinstance(v, tuple))       # RFC 2231 / 6266: filename* beats the ASCII fallback
+            for v in values:
                 if isinstance(v, tuple):                   # RFC 2231: (charset, language, value)
                     text = _decode_text(v[2].encode("latin-1", "replace"), v[0] or None)
                 else:
                     text = _decode_header_words(v)
-                return text.strip()
+                if text.strip():                           # an empty filename*= must not hide a usable fallback
+                    return text.strip()
         return None
     except Exception:
         return part.get_filename()
