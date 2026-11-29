@@ -42,21 +42,34 @@ def atts(raw):
     return [n.split(" – ")[0] for n in names(raw) if n.split(" – ")[0] not in BODYNAMES]
 
 
-def test_empty_unnamed_parts_are_linear_and_do_not_use_up_generated_names():
+def _count_lookups(monkeypatch):
+    """Timing-independent cost guard (CI runners vary 2x): the number of file-name lookups. Linear code needs a few per
+    part; a rescan of the mail per part (the quadratic regression) needs n*n/2."""
+    calls = [0]
+    real = archives._filename_of
+
+    def counting(part):
+        calls[0] += 1
+        return real(part)
+    monkeypatch.setattr(archives, "_filename_of", counting)
+    return calls
+
+
+def test_empty_unnamed_parts_are_linear_and_do_not_use_up_generated_names(monkeypatch):
     raw = mp(b"mixed", [BODY, part(b"application/pdf", b"", b"", b"base64"), part(b"application/pdf", b"", PDF64, b"base64")])
     assert atts(raw) == ["Anhang.pdf"]                 # the empty part left no entry, so it must not take the first name
     n = 20000
     raw = mp(b"mixed", [BODY] + [part(b"application/octet-stream", b"", b"", b"7bit")] * n)
-    t = time.perf_counter()
+    calls = _count_lookups(monkeypatch)
     assert atts(raw) == []
-    assert time.perf_counter() - t < 10                # quadratic: ~40 s for 20 000 (head 1ad8c94); linear: ~1 s
+    assert calls[0] < 20 * n                           # quadratic (head 1ad8c94): ~n*n/2 lookups
 
 
-def test_undecodable_unnamed_base64_parts_are_linear_too():
+def test_undecodable_unnamed_base64_parts_are_linear_too(monkeypatch):
     raw = mp(b"mixed", [BODY] + [part(b"application/pdf", b"", b"@@@@", b"base64")] * 20000)
-    t = time.perf_counter()
+    calls = _count_lookups(monkeypatch)
     assert atts(raw) == []
-    assert time.perf_counter() - t < 10
+    assert calls[0] < 20 * 20000
 
 
 def test_generated_names_are_numbered_without_gaps():
@@ -197,13 +210,13 @@ def test_inline_image_without_cid_and_name_is_named_bild_inline_with_its_extensi
     assert atts(raw) == ["Bild_inline.jpg"]
 
 
-def test_empty_nameless_attachments_are_linear_and_use_up_no_name():
+def test_empty_nameless_attachments_are_linear_and_use_up_no_name(monkeypatch):
     empty = part(b"application/pdf", b"Content-Disposition: attachment", b"", b"7bit")
     raw = mp(b"mixed", [BODY, empty, part(b"application/pdf", b"", PDF64, b"base64")])
     assert atts(raw) == ["Anhang.pdf"]                 # the silent empty attachment must not take the first name
-    t = time.perf_counter()
+    calls = _count_lookups(monkeypatch)
     assert atts(mp(b"mixed", [BODY] + [empty] * 20000)) == []
-    assert time.perf_counter() - t < 10
+    assert calls[0] < 20 * 20000
 
 
 def test_a_description_name_never_equals_a_real_attachment_name_case_insensitively():
