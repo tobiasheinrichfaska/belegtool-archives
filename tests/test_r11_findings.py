@@ -2,7 +2,12 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Tobias Heinrich
 """Audit round 11, R11-1: generated attachment names ("Anhang.pdf", "Anhang 2.pdf", ...) must cost O(1) each, an empty or
 undecodable unnamed part leaves no entry and must not use up a name, and a generated name never collides (case-insensitively)
-with the name of a real attachment of the same mail."""
+with the name of a real attachment of the same mail. Also R11-2 (unnamed payloads never vanish silently) and R11-3 (Bild_<cid>
+extension).
+
+Equivalent mutant, deliberately not pinned: dropping the per-extension counter store (``counters[ext] = n``) only changes the
+cost of name allocation, and every generated name takes one of at most ``_ARCHIVE_MAX_MEMBERS`` (500) member slots, so the rescan
+would be bounded by 500 names; the O(1) property itself is pinned through the 20 000-part timing tests above."""
 import io
 import time
 
@@ -190,3 +195,43 @@ def test_inline_cid_image_without_a_name_gets_the_extension_of_its_content(ctype
 def test_inline_image_without_cid_and_name_is_named_bild_inline_with_its_extension():
     raw = mp(b"related", [BODY, part(b"image/jpeg", b"Content-Disposition: inline", JPEG64, b"base64")])
     assert atts(raw) == ["Bild_inline.jpg"]
+
+
+def test_empty_nameless_attachments_are_linear_and_use_up_no_name():
+    empty = part(b"application/pdf", b"Content-Disposition: attachment", b"", b"7bit")
+    raw = mp(b"mixed", [BODY, empty, part(b"application/pdf", b"", PDF64, b"base64")])
+    assert atts(raw) == ["Anhang.pdf"]                 # the silent empty attachment must not take the first name
+    t = time.perf_counter()
+    assert atts(mp(b"mixed", [BODY] + [empty] * 20000)) == []
+    assert time.perf_counter() - t < 10
+
+
+def test_a_description_name_never_equals_a_real_attachment_name_case_insensitively():
+    real = part(b"application/pdf", b"Content-Disposition: attachment; filename=rechnung.PDF", PDF64, b"base64")
+    described = part(b"application/pdf", b"Content-Description: Rechnung.pdf", PDF64, b"base64")
+    got = atts(mp(b"mixed", [BODY, described, real]))
+    assert sorted(g.lower() for g in got) == ["anhang.pdf", "rechnung.pdf"], got
+
+
+def test_a_description_name_is_used_once_then_numbered():
+    described = part(b"application/pdf", b"Content-Description: Rechnung.pdf", PDF64, b"base64")
+    assert atts(mp(b"mixed", [BODY, described, described])) == ["Rechnung.pdf", "Anhang.pdf"]
+
+
+def _deep_text_attachment(extra):
+    k = archives._MAX_TEXT_DEPTH
+    return mp(b"mixed", [BODY, _deep(k + 3, part(b"text/plain", extra, b"named deep text"))])
+
+
+def test_deep_named_text_is_an_attachment_not_hidden_text():
+    assert atts(_deep_text_attachment(b"Content-Disposition: attachment; filename=x.txt")) == ["x.txt"]
+    assert atts(_deep_text_attachment(b"Content-Disposition: attachment")) == ["Anhang.txt"]
+    assert atts(_deep_text_attachment(b"Content-Disposition: inline; filename=y.txt")) == ["y.txt"]
+
+
+def test_the_hidden_text_placeholder_counts_against_the_member_cap(monkeypatch):
+    monkeypatch.setattr(archives, "_ARCHIVE_MAX_MEMBERS", 3)
+    k = archives._MAX_TEXT_DEPTH
+    pdf = lambda n: part(b"application/pdf", b"Content-Disposition: attachment; filename=%s.pdf" % n, PDF64, b"base64")   # noqa: E731
+    got = names(mp(b"mixed", [BODY, _deep(k + 3, part(b"text/plain", b"", b"DEEP")), pdf(b"a"), pdf(b"b")]))
+    assert any("Weitere Teile" in n for n in got), got                    # body + placeholder + a.pdf = 3 members: b.pdf is over the cap

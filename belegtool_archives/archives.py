@@ -1230,7 +1230,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             if body_part is not None and _filename_of(body_part):
                 body_part = _unnamed_body(msg) or body_part    # R10-2c: an inline file named r.html is not "the body"
             deep_roots: List[Any] = []
-            extra_parts = [p for p in _extra_text_parts(msg, body_part, 0, deep_roots) if p is not None and _text_of(p).strip()]
+            extra_parts = [p for p in _extra_text_parts(msg, body_part, deep=deep_roots) if p is not None and _text_of(p).strip()]
             deep_text = any(_has_hidden_text(r) for r in deep_roots)
         except Exception:
             extra_parts = []
@@ -1361,8 +1361,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 or ctype in _PLACEHOLDER_MESSAGE_TYPES or (maintype == "image" and "inline" not in disp and not cid))
             if explicit or loose:
                 content = part.get_payload(decode=True)
-                if not content and loose and maintype != "message":
-                    return                                  # an empty/undecodable unnamed part leaves no entry (and uses up no name)
+                if not content and maintype != "message" and (loose or not str(part.get_payload() or "").strip()):
+                    return                                  # nothing to import and nothing to report: no entry, and no name used up
                 if not fname or "." not in fname:
                     ext = _CTYPE_EXT.get(ctype) or next((e for sig, e in _MAGIC_EXT if (content or b"").startswith(sig)), "")
                     if not fname:
