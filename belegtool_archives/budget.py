@@ -12,7 +12,12 @@ Counters
 ``work``     inflated/read bytes, limit ``max_work`` (never refunded)
 ``members``  materialized members/nodes, limit ``max_members`` (never refunded)
 ``parse_cost`` model cost of the structured mail-header parses of the WHOLE import (every mail, nested ones
-             included), limit ``max_parse_cost`` (never refunded, monotone)
+             included), limit ``max_parse_cost`` (never refunded, monotone). It also pays for the blank lines of a
+             delivery-status part (``_EML_DSN_BLANK_COST`` per line)
+``lines``    lines handed to the stdlib MIME parser by the WHOLE import, limit ``max_lines`` (never refunded,
+             monotone): every parse of a mail charges its line count (top level, nested message/rfc822 re-parses,
+             .eml in zip/tar/msg, boundary-recovery re-parses), so a chain of nested mails or a zip of many big mails
+             cannot re-parse the same 12 M lines again and again (the per-mail cap ``_EML_MAX_LINES`` stays)
 
 CHARGING RULES (as implemented in ``archives.py``)
 --------------------------------------------------
@@ -81,6 +86,11 @@ mail of the import, nested too)                                                 
                                                                                                 a refused fetch or a
                                                                                                 mail that degrades to a
                                                                                                 stub
+Mail parse (every ``BytesFeedParser``    -                           -                           ``lines`` += the line
+run: top level, nested rfc822/.eml,                                                                  count of the parsed
+recovery re-parse)                                                                                   bytes, BEFORE the
+                                                                                                     parse; never
+                                                                                                     refunded
 =====================================  ==========================  ==========================  ==================
 
 INVARIANTS
@@ -93,6 +103,12 @@ INVARIANTS
   charge and clamps at 0), and only a member that opened as a real container is refunded.
 * ``parse_cost`` is monotone non-decreasing (``take_parse_cost`` ignores negative values); a nested mail can
   neither reset nor refund it, so N nested mails cost N mails' worth against ONE budget.
+* ``lines`` is monotone non-decreasing (``take_lines`` ignores negative values).
+* The shared ``parse_cost`` protects at most ~30 s of MODEL cost (``_EML_COST_BUDGET``) per import. Order matters: an
+  early crafted mail can exhaust the shared budget, and every later mail of the import then degrades to a stub (known
+  and accepted: the import stays bounded, a good mail after a bad one is lost, not the other way round). The
+  headroom of legit imports (< 1.5 M for 500 members) is ~20x only WITH the 500-member cap; without it a legit mix
+  costs 11.35 M, i.e. ~2.6x.
 * ``read_room`` = min(bytes_remaining, work_remaining) caps every single read.
 * The multi-stream tar loop re-evaluates its room per stream (what it inflated is charged only at the end, so it counts as
   spoken for): ``work`` never ends above ``max_work`` through it; the work-limit error is raised before it would.
@@ -129,7 +145,8 @@ class _Budget:
     """
 
     def __init__(self, max_bytes: int, max_members: int, max_depth: int,
-                 convert_member: Optional[ConvertMember] = None, *, max_work: int, max_parse_cost: int = 0):
+                 convert_member: Optional[ConvertMember] = None, *, max_work: int, max_parse_cost: int = 0,
+                 max_lines: int = 1 << 62):
         self.convert_member = convert_member
         self.max_bytes = max_bytes
         self.max_members = max_members
@@ -140,6 +157,8 @@ class _Budget:
         self.work = 0  # total inflated/read bytes, never refunded
         self.max_parse_cost = max_parse_cost  # caller passes archives._EML_COST_BUDGET, read at call time
         self.parse_cost = 0  # summed model cost (us) of all structured mail-header parses of the import, never refunded
+        self.max_lines = max_lines  # caller passes archives._EML_MAX_LINES_TOTAL, read at call time
+        self.lines = 0  # lines of all mail parses of the import, never refunded
 
     @property
     def bytes_remaining(self) -> int:
@@ -168,6 +187,13 @@ class _Budget:
 
     def take_parse_cost(self, n: int) -> None:
         self.parse_cost += max(0, n)
+
+    def take_lines(self, n: int) -> None:
+        self.lines += max(0, n)
+
+    @property
+    def lines_exhausted(self) -> bool:
+        return self.lines > self.max_lines
 
     def fits(self, n: int) -> bool:
         return not self.would_exceed(n) and self.work + n <= self.max_work

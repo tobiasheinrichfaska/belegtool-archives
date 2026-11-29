@@ -104,8 +104,8 @@ def test_digest_subparts_are_rejected_by_the_summed_budget(small, monkeypatch):
     # ADAPTED (shared import budget): the sum is the PER-MAIL cap now; the `small` fixture's shared budget (4 ms) is lifted, as the
     # nested mails of the digest re-parse and would charge it too
     monkeypatch.setattr(archives, "_EML_COST_BUDGET", 30_000_000)
-    monkeypatch.setattr(archives, "_EML_COST_BUDGET_PER_MAIL", 130_000)
-    parts = [_heavy(120, b"%d" % i) for i in range(8)]       # distinct; each ~700 bytes, ~4.4 ms of model cost per fetch (3 parts ~67 ms, 8 parts ~177 ms in all)
+    monkeypatch.setattr(archives, "_EML_COST_BUDGET_PER_MAIL", 260_000)   # ADAPTED (pass 5): 130_000 before the q=30 -> 60 recalibration
+    parts = [_heavy(120, b"%d" % i) for i in range(8)]       # distinct; each ~700 bytes, ~9 ms of model cost per fetch (3 parts ~134 ms, 8 parts ~350 ms in all)
     assert _rejected(_digest(parts))
     assert not _rejected(_digest(parts[:3]))                 # well below the budget
 
@@ -218,9 +218,10 @@ def test_boundary_is_recovered_from_the_delimiters(ctype, delim):
     names = _names(tree)
     assert "beleg.pdf" in names, names
     assert not any("MIME-Struktur" in n for n in names), names
-    body = [c for n, c in seen if n.endswith(".txt")]
+    body = [c for n, c in seen if n.endswith(".txt") and n != "Vorspann.txt"]
     assert body == [b"Hallo"], body                      # the text part only, not the raw MIME dump
-    assert [n for n in names if n.endswith(".txt")] and len(names) == 2
+    assert [c for n, c in seen if n == "Vorspann.txt"] == [b"Anbei die Belege."]   # pass 5: a recovered preamble is data
+    assert [n for n in names if n.endswith(".txt")] and len(names) == 3   # body, Vorspann.txt (pass 5), beleg.pdf
 
 
 def test_recovery_with_lf_and_cr_line_endings():

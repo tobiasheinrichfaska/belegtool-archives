@@ -50,8 +50,9 @@ def test_header_name_is_case_insensitive():
 
 def test_subject_70k_is_truncated_not_rejected():
     assert _passes(b"From: a@b.de\r\nSubject: " + b"s" * 70_000 + b"\r\n\r\nbody")   # was refused at 64 KiB
+    assert _passes(b"From: a@b.de\r\nContent-ID: " + b"s" * 70_000 + b"\r\n\r\nbody")   # Content-ID is truncated too (pass 5)
     assert "zu langen Kopfzeilenblock (> 16 KiB)" in _rejected(
-        b"From: a@b.de\r\nContent-ID: " + b"s" * 70_000 + b"\r\n\r\nbody")
+        b"From: a@b.de\r\nContent-Language: " + b"s" * 70_000 + b"\r\n\r\nbody")
 
 
 def test_unknown_header_2mib_rejected():

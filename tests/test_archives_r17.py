@@ -87,12 +87,14 @@ def test_cost_grows_quadratically_for_garbage_and_stays_small_for_legit_values()
     g2 = archives._header_cost("content-type", "@ " * 4096)
     assert 3.5 < g2 / g1 < 4.2                               # ~ n^2
     assert archives._header_cost("content-transfer-encoding", "@ " * 8000) > archives._EML_COST_BUDGET_PER_MAIL // 3
-    assert archives._header_cost("subject", "=? " * 2700) < archives._EML_COST_BUDGET_PER_MAIL // 20   # light class
+    # light class (pass 5: Subject is cut at 1024 characters, so that is the size that matters; coefficient 18 instead of 2)
+    assert archives._header_cost("subject", "=? " * 340) < archives._EML_COST_BUDGET_PER_MAIL // 20
+    assert 2 * archives._header_cost("subject", "@ " * 500) < archives._header_cost("content-type", "@ " * 500)
 
 
 def test_constants_state_the_calibration():
     assert archives._EML_MAX_HEADER_GROUP == 16 * 1024
-    assert archives._EML_SUBJECT_PARSE_MAX == 8 * 1024
+    assert archives._EML_SUBJECT_PARSE_MAX == 1024
     assert archives._EML_COST_BUDGET_PER_MAIL == 9_000_000
 
 
@@ -107,9 +109,9 @@ def test_oversized_garbage_is_refused_by_the_value_cap_at_real_constants(registr
 
 def test_value_cap_is_exact_for_the_registry():
     reg = archives._GuardedHeaderRegistry()
-    reg("Content-ID", "a" * archives._EML_MAX_HEADER_GROUP)
+    reg("Content-Language", "a" * archives._EML_MAX_HEADER_GROUP)
     with pytest.raises(archives._EmlHeaderTooComplex, match=r"\(> 16 KiB\)"):
-        reg("Content-ID", "a" * (archives._EML_MAX_HEADER_GROUP + 1))
+        reg("Content-Language", "a" * (archives._EML_MAX_HEADER_GROUP + 1))
 
 
 def test_every_fetch_is_charged_and_nothing_is_memoized():

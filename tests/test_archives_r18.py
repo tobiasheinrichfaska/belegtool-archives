@@ -169,7 +169,7 @@ def dsn(blank: bytes, n: int, token: bytes = b"message/delivery-status") -> byte
 
 
 def test_constant():
-    assert archives._EML_MAX_DSN_BLANK_LINES == 100_000
+    assert archives._EML_MAX_DSN_BLANK_LINES == 20_000
 
 
 def test_count_blank_lines_is_exact_for_every_line_ending():
@@ -190,8 +190,8 @@ def test_blank_line_flood_in_a_delivery_status_is_refused(monkeypatch, blank):
 
 def test_flood_is_refused_at_the_real_constant_before_any_parse(monkeypatch):
     parsed = []
-    monkeypatch.setattr(archives, "BytesParser", lambda *a, **k: parsed.append(1) or pytest.fail("parsed"))
-    with pytest.raises(ValueError, match=r"Zustellbericht \(> 100000\)"):
+    monkeypatch.setattr(archives, "BytesFeedParser", lambda *a, **k: parsed.append(1) or pytest.fail("parsed"))
+    with pytest.raises(ValueError, match=r"Zustellbericht \(> 20000\)"):
         archives.extract_email_to_structure(dsn(b"\r\n", 150_000), conv)
     assert not parsed
 
@@ -289,9 +289,11 @@ def test_nested_rfc822_part_with_a_broken_level_gives_up_gracefully(recoveries):
     assert any(n.endswith(".txt") for n in names) and any("MIME-Struktur nicht lesbar" in n for n in names), names
 
 
-def test_delivery_status_token_is_found_across_window_borders_and_in_any_case():
-    pad = b"x" * ((1 << 20) - 10)
-    assert archives._mentions_delivery_status(pad + b"Message/Delivery-Status" + b"y")      # straddles the 1 MiB border
-    assert archives._mentions_delivery_status(b"MESSAGE/DELIVERY-STATUS")
-    assert not archives._mentions_delivery_status(pad + b"message/delivery-statu" + pad)
-    assert not archives._mentions_delivery_status(b"")
+def test_delivery_status_header_is_found_across_window_borders_and_in_any_case():
+    pad = b"x" * ((1 << 20) - 20)
+    pos = lambda d: list(archives._dsn_header_positions(d))
+    assert len(pos(pad + b"\r\nContent-Type: Message/Delivery-Status" + b"\r\n")) == 1   # token straddles the 1 MiB border
+    assert len(pos(b"CONTENT-TYPE: MESSAGE/DELIVERY-STATUS")) == 1
+    assert not pos(pad + b"message/delivery-statu" + pad)
+    assert not pos(b"see message/delivery-status here")                      # the token alone arms nothing (pass 5)
+    assert not pos(b"")
