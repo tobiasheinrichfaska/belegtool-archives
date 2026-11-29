@@ -584,11 +584,8 @@ def _clean_cte(value: str) -> str:
 class _MailPolicy(policy.Compat32):
     """compat32 (plain-string headers: ``Message.get_content_type`` & co. split the string, linear; ``policy.default``
     re-ran the structured-header parser ~11x per part, 150 ms for a 15 KB header — audit r3 R3-1), with oversized or
-    quote-hazardous structural headers reduced at fetch time, a tolerant Content-Transfer-Encoding and, for a
-    multipart whose boundary the strict parse could not use, the boundary found by ``_find_repairs`` (``repairs``
-    maps the RAW Content-Type value to its replacement)."""
-
-    repairs = None
+    quote-hazardous structural headers reduced at fetch time and a tolerant Content-Transfer-Encoding. (A multipart whose
+    boundary the strict parse could not use is repaired PER PART by ``_parse_mail``.)"""
 
     def header_fetch_parse(self, name, value):
         if isinstance(value, str):
@@ -596,9 +593,7 @@ class _MailPolicy(policy.Compat32):
             if lname == "content-transfer-encoding":
                 value = _clean_cte(value)
             elif lname in _STRUCTURE_HEADERS:
-                if self.repairs and lname == "content-type" and value in self.repairs:
-                    value = self.repairs[value]
-                elif len(value) > _MAX_HEADER_BYTES or _param_hazard(value):
+                if len(value) > _MAX_HEADER_BYTES or _param_hazard(value):
                     value = _reduced_structure_header(value)
         return super().header_fetch_parse(name, value)
 
@@ -629,11 +624,12 @@ def _drop_oversized_headers(msg) -> None:
 # an unterminated quote, ``boundary=B"`` ... yield a boundary that never occurs in the body and the parser returns ONE
 # text part: every attachment gone, silently. ``policy.default`` tokenised such headers tolerantly. Layered, strict first:
 #   1. the strict compat32 parse (as before);
-#   2. a multipart whose payload is still one string (``_find_repairs``): candidate boundaries from the RAW header
+#   2. a multipart whose payload is still one string (``_repair_for``): candidate boundaries from the RAW header
 #      (quoted / unterminated / unquoted / RFC 2231), each VERIFIED against the body (a ``--<boundary>`` line must
 #      exist); else a boundary sniffed from the body itself (an opener line with its ``--X--`` closer);
 #   3. still unsplit: ``_eml_children`` adds a visible placeholder instead of dropping the attachments.
-# A repair re-parses the whole message with the corrected header (nested sloppy multiparts need further passes).
+# A repair re-parses only THAT part's payload with the corrected header and grafts the result onto it (nested sloppy
+# multiparts need further passes; two parts with the same raw header are repaired independently).
 _MAX_REPAIR_PASSES = 4
 _MAX_BOUNDARY_CANDIDATES = 16
 _LAX_MULTIPART = re.compile(r"\A[\s;,:]*multipart\s*(?:/\s*([A-Za-z0-9.+-]+))?", re.IGNORECASE)
@@ -735,30 +731,24 @@ def _first_content_type(part) -> Optional[str]:
     return None
 
 
-def _find_repairs(msg, known: Dict[str, str]) -> Dict[str, str]:
-    """Raw Content-Type value -> replacement, for every multipart of ``msg`` that was NOT split into parts although its
-    body carries boundary lines."""
-    found: Dict[str, str] = {}
-    for part in msg.walk():
-        if not isinstance(part._payload, str):             # a split multipart / message part has a list
-            continue
-        raw = _first_content_type(part)
-        if raw is None or raw in known or raw in found:
-            continue
-        lax = _LAX_MULTIPART.match(raw)
-        if part.get_content_maintype() != "multipart" and not lax:
-            continue
-        body = part._payload
-        if not body.strip():
-            continue
-        boundary = next((b for b in _boundary_candidates(raw) if _has_boundary_line(body, b)), None) or _sniff_boundary(body)
-        if boundary is None:
-            continue
-        sub = (part.get_content_subtype() if part.get_content_maintype() == "multipart" else (lax.group(1) or "mixed"))
-        if not re.fullmatch(r"[A-Za-z0-9.+-]{1,40}", sub or ""):
-            sub = "mixed"
-        found[raw] = 'multipart/%s; boundary="%s"' % (sub, boundary.replace("\\", "\\\\").replace('"', '\\"'))
-    return found
+def _repair_for(part) -> Optional[str]:
+    """The ``Content-Type`` value that makes the multipart ``part`` (still one string) splittable, or None."""
+    raw = _first_content_type(part)
+    if raw is None:
+        return None
+    lax = _LAX_MULTIPART.match(raw)
+    if part.get_content_maintype() != "multipart" and not lax:
+        return None
+    body = part._payload
+    if not body.strip():
+        return None
+    boundary = next((b for b in _boundary_candidates(raw) if _has_boundary_line(body, b)), None) or _sniff_boundary(body)
+    if boundary is None:
+        return None
+    sub = (part.get_content_subtype() if part.get_content_maintype() == "multipart" else (lax.group(1) or "mixed"))
+    if not re.fullmatch(r"[A-Za-z0-9.+-]{1,40}", sub or ""):
+        sub = "mixed"
+    return 'multipart/%s; boundary="%s"' % (sub, boundary.replace("\\", "\\\\").replace('"', '\\"'))
 
 
 def _is_unsplit_multipart(part) -> bool:
@@ -770,14 +760,26 @@ def _is_unsplit_multipart(part) -> bool:
 
 
 def _parse_mail(data: bytes):
-    pol, repairs = _MAIL_POLICY, {}
-    for _ in range(_MAX_REPAIR_PASSES + 1):
-        msg = BytesParser(policy=pol).parsebytes(data)
-        new = _find_repairs(msg, repairs)
-        if not new:
+    msg = BytesParser(policy=_MAIL_POLICY).parsebytes(data)
+    tried = set()
+    for _ in range(_MAX_REPAIR_PASSES):
+        todo = [p for p in msg.walk() if isinstance(p._payload, str) and id(p) not in tried]
+        grafted = False
+        for part in todo:
+            tried.add(id(part))
+            value = _repair_for(part)
+            if value is None:
+                continue
+            sub = BytesParser(policy=_MAIL_POLICY).parsebytes(
+                ("Content-Type: %s\r\n\r\n" % value).encode("ascii", "surrogateescape")
+                + part._payload.encode("ascii", "surrogateescape"))
+            if not isinstance(sub._payload, list):
+                continue
+            part.replace_header("Content-Type", value)
+            part._payload, part.preamble, part.epilogue = sub._payload, sub.preamble, sub.epilogue
+            grafted = True
+        if not grafted:
             break
-        repairs.update(new)
-        pol = _MAIL_POLICY.clone(repairs=repairs)
     _drop_oversized_headers(msg)
     return msg
 

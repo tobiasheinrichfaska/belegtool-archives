@@ -17,7 +17,7 @@ import pytest
 from belegtool_archives import archives
 from r5_support import eml, pdf_part, names
 
-OPEN = {"R5-2"}
+OPEN = set()
 
 
 def xf(ident):
