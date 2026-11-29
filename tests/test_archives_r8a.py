@@ -5,7 +5,6 @@ import gzip
 import io
 import struct
 import tarfile
-import time
 import zipfile
 
 import pytest
@@ -44,13 +43,22 @@ def _tar(*names):
 
 
 # 1) multi-stream gzip -------------------------------------------------------------------
-def test_many_empty_gzip_members_rejected_fast():
+def test_many_empty_gzip_members_rejected(monkeypatch):
+    # Counter-based: the stream cap must stop inflation after exactly _MAX_TAR_STREAMS streams,
+    # so the 5000 trailing empty members are never decoded.
+    calls = []
+    orig = archives._inflate_one_stream
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(archives, "_inflate_one_stream", counting)
     data = _tar("a.pdf")
     blob = gzip.compress(data) + gzip.compress(b"") * 5000
-    t = time.perf_counter()
     with pytest.raises(ValueError, match="zu viele Datenströme"):
         archives.extract_tar_to_structure(blob)
-    assert time.perf_counter() - t < 2
+    assert len(calls) == archives._MAX_TAR_STREAMS
 
 
 def test_few_gzip_members_still_work():
@@ -88,8 +96,9 @@ def test_hundreds_of_longlink_headers_degrade_to_valueerror():
         archives.extract_tar_to_structure(_longlink_tar(1500))
 
 
-def test_nested_recursive_tar_degrades():
-    outer = _tar("in.tar")  # placeholder content replaced below
+def test_nested_tar_with_longlink_flood_degrades_to_stub():
+    # A real tar whose member is itself a tar full of LongLink headers: the inner tar fails to
+    # parse, so the member becomes a stub carrying the inner error's text.
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
         inner = _longlink_tar(1500)
@@ -97,8 +106,7 @@ def test_nested_recursive_tar_degrades():
         ti.size = len(inner)
         tf.addfile(ti, io.BytesIO(inner))
     res = archives.extract_tar_to_structure(buf.getvalue())
-    assert len(res) == 1 and "nicht importierbar" in res[0]["name"]
-    assert outer
+    assert [n["name"] for n in res] == ["in.tar – nicht importierbar (Ungültiges TAR-Archiv)"]
 
 
 # 3) zip EOCD ----------------------------------------------------------------------------
@@ -134,19 +142,16 @@ def test_zip_within_cap_still_works(monkeypatch):
 
 def test_zip_unsupported_version_is_valueerror():
     data = bytearray(_zip("a.pdf"))
-    # patch "version needed" of the central directory entry to 255 -> NotImplementedError path
+    # "version needed" of the central directory entry -> 25.5: zipfile raises NotImplementedError
+    # ("zip file version 25.5") while reading the directory, and the archive layer must turn it
+    # into a ValueError.
     i = data.index(b"PK\x01\x02")
     data[i + 6:i + 8] = b"\xff\x00"
     bad = bytes(data)
-    try:
-        with zipfile.ZipFile(io.BytesIO(bad)) as z:
-            z.infolist()
-            z.open(z.infolist()[0]).read()
-    except NotImplementedError:
-        with pytest.raises(ValueError, match="Ungültiges ZIP-Archiv"):
-            archives.extract_zip_to_structure(bad)
-    except Exception:
-        pytest.skip("mutation not reproducible on this Python")
+    with pytest.raises(NotImplementedError, match="zip file version"):
+        zipfile.ZipFile(io.BytesIO(bad))
+    with pytest.raises(ValueError, match="Ungültiges ZIP-Archiv"):
+        archives.extract_zip_to_structure(bad)
 
 
 def test_zip_notimplemented_from_infolist_is_valueerror(monkeypatch):

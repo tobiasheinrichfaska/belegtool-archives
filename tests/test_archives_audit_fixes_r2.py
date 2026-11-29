@@ -95,7 +95,8 @@ def test_z2_tar_forged_declared_size_does_not_drain_budget(monkeypatch):
 
 
 # ---- Z3 ----
-def test_z3_failed_member_refunds_reservation_and_never_negative():
+def test_z3_budget_bytes_never_negative():
+    # Arithmetic of the budget counter only (no archive involved): refunds never drive it below 0.
     b = archives._new_budget()
     b.take_bytes(-5)
     assert b.bytes == 0

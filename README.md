@@ -9,16 +9,38 @@ host application. Origin: split out with its full history from DigitalerUnterlag
 
 ## What it does
 
-- Recurses into nested containers (`.zip`/`.tar`/`.tgz`/`.eml`/`.msg` inside another container), depth-bounded
-  (`_ARCHIVE_MAX_DEPTH = 10`); one shared budget (decoded bytes + member count, `limits.BOMB_CAP_*`) spans all levels.
-- Zip members are limited to stored/deflate (bzip2/LZMA are refused); tar streams (gz/bz2/xz, multi-stream) are
-  inflated bounded by the remaining budget; member paths become folder nodes (path traversal and drive letters
-  stripped, total folder depth capped).
-- Mail: body + attachments (EML via the standard library; MSG via the own reader `msg_reader.py` on `olefile` + `compressed-rtf`, extra `msg`). An Outlook message attached to a `.msg` is recursed like any nested container.
+- Recurses into nested containers: `.zip`, `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.tgz`, `.tbz`, `.tbz2`, `.txz`, `.eml` and `.msg`,
+  inside another container or inside a mail. Nesting is limited to 10 levels. One budget (decoded bytes, materialized members and total
+  work) is shared by all levels of one import.
+- ZIP members are read only as stored or deflated (bzip2 and LZMA members are refused). Tar streams (gzip, bzip2, xz; multi-stream) are
+  inflated within the remaining budget.
+- Member paths become folder nodes. `/` and `\` both separate folders; `.`, `..` and drive segments such as `C:` are dropped. See
+  [Naming](#naming).
+- Mail: body and attachments. EML is read with the standard library. MSG is read by the own reader `msg_reader.py` on `olefile` and
+  `compressed-rtf` (extra `msg`). An Outlook message attached to a mail, or a `.msg` attached to a `.msg`, is recursed like any nested
+  container.
+
+## Public API
+
+Exported by `belegtool_archives/__init__.py` (`__all__`):
+
+- `extract_zip_to_structure(path_or_bytes, *, convert_member=None)`: ZIP archive to a list of nodes.
+- `extract_tar_to_structure(path_or_bytes, *, convert_member=None)`: tar archive, optionally gzip, bzip2 or xz compressed.
+- `extract_email_to_structure(path_or_bytes, *, convert_member=None)`: one mail, EML or MSG. The format is decided by the file signature
+  (CFB means MSG).
+- `convert_member`: keyword-only in all three functions. It is the host callable described under [Converter contract](#converter-contract).
+- `ConvertMember`: type alias of that callable, `Callable[[bytes, str], bytes | io.BytesIO]`.
+- `unsupported_zip_member(info)`: returns a German reason string when a `zipfile.ZipInfo` uses a refused compression method, and `""` otherwise.
+- `BOMB_CAP_BYTES`: the decoded-byte cap of one import, 500 MB.
+- `BOMB_CAP_ENTRIES`: the member cap of one import, 500.
+
+Each `path_or_bytes` argument accepts a file path, `bytes`, or a binary file object. Keyword arguments starting with `_` are internal
+(used for recursion) and not part of the API. Each `extract_*` function returns a list of nodes: leaves `{"name", "content"}` with a
+`BytesIO` of the converted PDF, and folders `{"name", "children"}`.
 
 ## Converting members
 
-The library does not convert images/Office/HTML. The host injects a callable:
+The library does not convert images, Office files or HTML. The host injects a callable:
 
 ```python
 from belegtool_archives import extract_zip_to_structure
@@ -29,19 +51,113 @@ def convert_member(content: bytes, name: str):   # return PDF bytes or io.BytesI
 tree = extract_zip_to_structure(data, convert_member=convert_member)
 ```
 
-Without `convert_member` only `.pdf` members pass through; every other member degrades to a folder node
-`"<name> – nicht importierbar (<reason>)"`.
+Without `convert_member`, only `.pdf` members pass through (see [Converter contract](#converter-contract) for the PDF check). Every other
+member, and every mail body, becomes a stub: a folder node `"<name> – nicht importierbar"`, with the converter's reason in parentheses
+when there is one. Without a converter, the reason is `kein Konverter für dieses Format`, which is only shown for ZIP/TAR members and
+mail attachments.
 
 ## Converter contract
 
 For hosts that inject `convert_member`:
 
-- **Signature:** `convert_member(content: bytes, name: str) -> bytes | io.BytesIO`. Called only for non-container members (`.zip`, `.tar`, `.tgz`, `.eml`, `.msg` are recursed instead). Raise to degrade a member to a "nicht importierbar" stub; the exception text becomes the stub's reason, so keep it free of internal detail. A result without a `%PDF` header is also turned into a stub.
-- **Input budget:** each member's decoded input bytes count against 500 MB (`limits.BOMB_CAP_BYTES`); total work across all nesting levels may reach 4x that (`archives._ARCHIVE_WORK_FACTOR`). This bounds what is read, not what the converter produces.
-- **Output is not counted** and stays in the result tree. Enforce your own limit inside `convert_member`; we suggest at most 50 MB per converted member and a total cap for the whole call.
-- **Untrusted input:** no external fetches, no macros or active content, and a time limit per conversion. The library enforces none of these.
-- **Top-level input:** capped at 2x the byte cap above (`archives._ARCHIVE_MAX_INPUT_BYTES_FACTOR`). A larger container is rejected with `ValueError('Container zu groß ...')` before it is parsed. The input is read fully into memory, so enforce your own upload limit before calling any `extract_*` function as well.
-- **Leaf names:** names from EML/MSG are sanitized to a single leaf name: no path separators or control characters, `:`, `/` and `\` become `_`, at most 150 characters. Leaf names from ZIP/TAR members may still be folder paths in the tree structure, but `.`, `..` and drive segments are dropped; beyond the folder depth cap the rest of the path stays in the leaf name. Hosts that write to disk must still join paths safely, i.e. resolve the target and check that it stays inside the destination folder.
+- **Signature:** `convert_member(content: bytes, name: str) -> bytes | io.BytesIO`. It is called only for non-container members. `.zip`,
+  `.tar`, `.tar.*`, `.tgz`, `.tbz`, `.tbz2`, `.txz`, `.eml` and `.msg` are recursed instead.
+- **Failure:** raise an exception. For ZIP/TAR members and mail attachments, the exception text becomes the stub's reason, so keep it free
+  of internal detail. For mail **bodies** the exception text is dropped and the stub has no reason.
+- **Stub format:** `<name> – nicht importierbar (<reason>)`. The parentheses are omitted when there is no reason.
+- **Result check:** the result must contain `%PDF` within its first 1024 bytes. Otherwise the member becomes a stub with the reason
+  `PDF-Inhalt ungültig`. This applies to mail bodies too, and for them the reason is kept.
+- **Input budget:** the decoded bytes a member reads count against the byte budget of the whole import (500 MB, `BOMB_CAP_BYTES`), across
+  all nesting levels. The total of bytes read or inflated, which is never refunded, may reach 4 times that. This bounds what is read, not
+  what the converter produces.
+- **Output is not counted** and stays in the result tree. Enforce your own limit inside `convert_member`. The suggestion is at most 50 MB
+  per converted member and a total cap for the whole call.
+- **Untrusted input:** no external fetches, no macros or active content, and a time limit per conversion. The library enforces none of
+  these.
+- **Top-level input:** capped at 1000 MB, twice the byte cap. A larger container is rejected with `ValueError('Container zu groß ...')`
+  before it is parsed. The input is read fully into memory, so enforce your own upload limit before calling any `extract_*` function.
+
+## Naming
+
+- **ZIP/TAR member paths:** split at `/` and `\`. Each folder name and leaf name then goes through the same sanitizing:
+  control and format characters are removed, `\`, `/` and `:` become `_`, leading spaces and trailing dots and spaces are removed, Windows
+  device names (`CON`, `NUL`, `COM1`, ...) get a `_` prefix, and the result is at most 150 characters with its extension kept.
+  Leaf names never contain `/`, `\` or `:`.
+- **Folder depth:** a member path creates at most 24 folder levels. Beyond that the remaining segments are joined with `_` into the leaf
+  name. The total folder depth of one import, counting container nesting and member paths together, is capped at 120.
+- **EML/MSG leaf names** (mail subjects, attachment names): a single leaf name. `\`, `/` and `:` become `_`, control and format characters
+  are removed, and the result is at most 150 characters. A subject time `09:15:00` therefore appears as `09_15_00`. For attachment names
+  the email parser unescapes quoted-string backslashes first (a header `filename="a\\b.pdf"` is read as `a\b.pdf`), and that backslash
+  then becomes `_` too.
+- **Duplicates:** names that clash inside one folder get ` (2)`, ` (3)`, ... before the extension. Comparison is case-insensitive and
+  Unicode-normalized, so `Bild.png` and `BILD.png` become `Bild.png` and `BILD (2).png`.
+- **Nameless mail parts:** an attachment without a name becomes `Anhang.<ext>`, with the extension from its content type (`.bin` when the
+  type is unknown). A nameless image becomes `Bild_<Content-ID>`, `Bild_inline` (inline image without Content-ID), or `Bild<ext>`. A
+  nameless attached mail is named after its subject with `.eml`. An attachment name without any extension gets the content type's
+  extension appended. A name whose extension the dispatcher does not know (`Belege.2024`) gets the content type's extension appended
+  when that maps to a known type.
+- **Host responsibility:** hosts that write to disk must still join paths safely, by resolving the target and checking that it stays
+  inside the destination folder.
+
+## Behaviour notes
+
+**Silent skips** (no stub, not counted towards the member limit):
+
+- Nameless signature and delivery-report parts of a mail: `application/pgp-signature`, `application/pkcs7-signature`,
+  `application/x-pkcs7-signature`, `message/delivery-status`, `message/disposition-notification` and `message/feedback-report`.
+- ZIP directory entries, and TAR entries that are not regular files (directories, links, devices).
+- macOS metadata in ZIP and TAR, also when nested: the `__MACOSX/` tree, AppleDouble sidecars (`._*`) and `.DS_Store`. Other dotfiles are kept.
+
+**Stub labels** (each one is `<label> – nicht importierbar (<reason>)`):
+
+- `Weitere Einträge` (ZIP/TAR), `Weitere Anhänge` (MSG) and `Weitere Teile` (EML) with reason `Limit überschritten`: the member limit is
+  reached, and the rest of the container is not read.
+- `zu tief verschachtelt`: the nesting limit or the total folder-depth limit is reached, and the container is not opened.
+- `Anhang.ics` with reason `Kalendereintrag` and `Anhang.vcf` with reason `Kontakt (vCard)`: nameless calendar or vCard parts. Other
+  nameless text parts get the reason `kein Dateiname`.
+- `zu groß`: the part does not fit the remaining byte budget, or the body is over the cap.
+- MSG attachments that carry no data get the reasons `Anhang ohne Daten`, `Verknüpfung statt Datei nicht unterstützt`,
+  `Web-Verweis nicht unterstützt` or `benutzerdefinierter Anhang nicht unterstützt`.
+
+**Mail bodies:**
+
+- EML: the body is chosen by MIME type in the order HTML, plain text, RTF. The body text is decoded with the declared charset, strictly;
+  if that fails it is tried as UTF-8, then as Windows-1252 with replacement characters.
+- MSG: the body is chosen in the order HTML (0x1013, bytes as stored), then HTML unwrapped from an encapsulated RTF (`\fromhtml1`),
+  then plain text turned into minimal HTML, then the raw RTF as `.rtf`. An ordinary, non-encapsulated RTF is not converted.
+- MSG: if the HTML or RTF body is too large for the remaining budget, the plain text is used instead.
+
+**EML pre-scan limits:** checked on the raw bytes before the MIME tree is built. A mail that exceeds one of them fails as a whole: a
+top-level `.eml` raises `ValueError`, and a nested one becomes a stub carrying that message.
+
+- more than 20 times the member limit (10 000) lines that start with `--` (MIME boundaries);
+- more than 1000 `;` on one line (header parameter lists);
+- more than 5000 consecutive lines that start with a space or tab (folded header continuations);
+- more than 200 000 lines that average less than 16 bytes.
+
+**Other notes:**
+
+- Attachments are read from MSG only up to the remaining budget. An attachment whose properties cannot be read is kept as data when its
+  data stream is readable.
+- Tar: `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.tgz`, `.tbz`, `.tbz2` and `.txz` members are recursed like `.tar`. A bare `.gz` is not.
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| Decoded bytes per import, all nesting levels (`BOMB_CAP_BYTES`) | 500 MB |
+| Total work per import: bytes read or inflated, never refunded | 4 times the byte cap (2000 MB) |
+| Top-level input container | 2 times the byte cap (1000 MB) |
+| Materialized members per import (`BOMB_CAP_ENTRIES`) | 500 |
+| Nesting depth | 10 levels |
+| Compressed streams per tar (gzip, bzip2 or xz members) | 1000 |
+| Folder depth per member path / per import | 24 / 120 |
+| Length of one leaf name | 150 characters |
+| MSG: body stream read | 64 MB |
+| MSG: compressed RTF read / decoded RTF | 32 MB / 32 MB |
+| MSG: properties of a message / of one attachment | 4 MB / 1 MB |
+
+Declared sizes (ZIP, TAR) are only a cheap pre-check. The bytes that actually decode are charged to the budget.
 
 ## Install
 
@@ -57,25 +173,25 @@ pip install -e .[dev] && pytest    # development
 `.msg` support is an own reader (`belegtool_archives/msg_reader.py`, `rtf_deencap.py`) on two **permissive** packages, installed by the
 extra `msg`: **`olefile` 0.47 - BSD-2-Clause** (PyPI: `License: BSD`, classifier "BSD License", wheel `LICENSE.txt` = two-clause BSD) and
 **`compressed-rtf` 1.0.7 - MIT** (PyPI: `license_expression: MIT`). They replace `extract-msg` (GPLv3) and its dependency RTFDE (LGPLv3),
-which are no longer imported, listed or bundled. (A guard test against these GPL/LGPL dependencies lives in the main repository, not in this
-one.) Without the extra, a top-level `.msg` input raises `ValueError('MSG-Unterstützung nicht installiert ...')`; a `.msg` nested inside a
+which are no longer imported, listed or bundled. `tests/test_msg_reader.py` asserts that neither `extract_msg` nor `RTFDE` is loaded.
+Without the extra, a top-level `.msg` input raises `ValueError('MSG-Unterstützung nicht installiert ...')`; a `.msg` nested inside a
 ZIP/TAR/EML/MSG degrades to a "nicht importierbar" member, and everything else works.
 
-Behaviour notes (pinned in `tests/test_msg_parity.py` / `tests/test_msg_reader.py`): body priority HTML (0x1013, bytes as stored) > HTML
-unwrapped from an encapsulated RTF (`\fromhtml1`, simplified de-encapsulation, no RTFDE) > plain text turned into minimal HTML > raw RTF as
-`.rtf`; an ordinary (non-encapsulated) RTF is NOT converted. Deliberate deviations from extract-msg: embedded messages are recursed (extract-msg
-degraded them), an attachment without data no longer fails the whole mail, unreadable RTF/strings degrade instead of raising.
+Deliberate deviations from extract-msg: embedded messages are recursed (extract-msg degraded them), an attachment without data no longer
+fails the whole mail, unreadable RTF or strings degrade instead of raising, and ANSI strings are decoded as Windows-1252 (see
+[Changelog](#versioningchangelog)). An ordinary, non-encapsulated RTF is not converted to HTML or text, and no RTFDE is used.
+Behaviour shared with extract-msg is pinned in `tests/test_msg_parity.py`; the deviations are pinned in `tests/test_msg_reader.py`.
 **Tested with synthetic files only (`tests/msg_fixture.py`) - never with real Outlook mails.**
 
-## Behaviour notes / Migration
+## Versioning/Changelog
 
-- Leaf names produced from mail subjects and attachments are sanitized single leaf names: `:`, `/` and `\` become `_` (e.g. a subject
-  time `09:15:00` appears as `09_15_00`). This changes the names of mail bodies compared with releases before the audit rounds - hosts
-  that match imported items by name must account for it. Duplicate names get ` (2)` suffixes, compared case-insensitively.
-- AppleDouble sidecars (`._*`), the `__MACOSX/` tree and `.DS_Store` are skipped in ZIP/TAR archives (also nested); they do not count
-  towards the member limit. Other dotfiles are kept.
-- ANSI `.msg` strings default to Windows-1252 (deliberate deviation from extract-msg).
-- Limits: input cap 2x the decoded cap, work cap 4x, 500 members, 10 nesting levels.
+The version is `0.1.0` (`pyproject.toml`, `belegtool_archives/__init__.py`). It is not bumped for the changes below, and the repository has
+no separate changelog file yet. These changes alter results compared with imports made by the 0.1.0-era code:
+
+- **Name sanitizing:** EML/MSG leaf names and ZIP/TAR folder and leaf names are sanitized as described under [Naming](#naming). Mail body
+  names change, for example `09:15:00` becomes `09_15_00`. Hosts that match imported items by name must account for this.
+- **Code page:** ANSI `.msg` strings are decoded as Windows-1252. The extract-msg path used ISO-8859-15, which maps bytes 0x80-0x9F to
+  control characters instead of quotes or the euro sign.
 
 ## License
 

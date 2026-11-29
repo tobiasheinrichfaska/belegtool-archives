@@ -10,8 +10,8 @@ package RTFDE did lazily and what this reader deliberately does not reproduce; t
 the plain text body or hands the RTF over as ``.rtf``).
 
 It is a *simplified* reading of the spec (htmltag groups + text outside ``\\htmlrtf`` runs): no mhtml tags, no
-nested-object handling. Hostile input is bounded: group nesting is capped, tokenizing is a single linear regex
-pass and output size never exceeds the input size.
+nested-object handling. Hostile input is bounded: group nesting is capped and tokenizing is a single linear regex
+pass. In HTML mode the output is at most about twice the input (a ``\\uN`` control word becomes a ``&#N;`` reference).
 """
 import codecs
 import re

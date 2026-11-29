@@ -13,7 +13,7 @@ import zipfile
 from belegtool_archives import archives
 from helpers import create_valid_pdf
 
-_MAX_TREE_DEPTH = 200  # the host .belegtool loader limit (mirrored; guarded host-side in tests/test_limits.py)
+_MAX_TREE_DEPTH = 200  # the host .belegtool loader's tree depth limit, mirrored here as a constant
 
 
 def _deep_zip(levels: int, folders_per_level: int) -> bytes:

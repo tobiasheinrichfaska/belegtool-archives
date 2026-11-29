@@ -50,24 +50,29 @@ def test_z2_truncated_tgz_charges_inflated_bytes():
     assert budget.bytes > 50_000
 
 
-def test_z2_corrupt_stream_charges_partial_output():
+def test_z2_corrupt_gzip_without_output_charges_no_bytes():
     bad = gzip.compress(_tar(b"B" * 300_000))
     bad = bad[:200] + b"\xff" * 20 + bad[220:]
     budget = archives._new_budget()
     with pytest.raises(ValueError):
         archives.extract_tar_to_structure(bad, _budget=budget)
-    # observed: the corrupt stream is rejected before any inflated output is charged
+    # Observed: the corruption hits before any output exists, so no bytes are charged. Only the
+    # per-stream work cost is (_STREAM_WORK_COST = 1024).
     assert budget.bytes == 0
+    assert budget.work == archives._STREAM_WORK_COST
 
 
-def test_z2_corrupt_bz2_error_path_charges(monkeypatch):
+def test_z2_corrupt_bz2_without_output_charges_no_bytes(monkeypatch):
     raw = bz2.compress(_tar(b"C" * 400_000))
     # corrupt the tail: the early blocks may inflate before the CRC/format error
     bad = raw[:-12] + b"\x00" * 12
     budget = archives._new_budget()
     with pytest.raises(ValueError):
         archives.extract_tar_to_structure(bad, _budget=budget)
+    # Observed: no output was produced before the error, so no bytes are charged; only the
+    # per-stream work cost is (_STREAM_WORK_COST = 1024).
     assert budget.bytes == 0
+    assert budget.work == archives._STREAM_WORK_COST
 
 
 def test_z2_many_truncated_tgz_in_zip_stop_at_cap(monkeypatch):

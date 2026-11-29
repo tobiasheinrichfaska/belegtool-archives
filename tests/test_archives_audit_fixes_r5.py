@@ -94,16 +94,23 @@ def test_b1_tar_junk_over_cap_rejected(cap):
 
 @pytest.mark.parametrize("kind", ["zip", "tar", "tgz"])
 def test_b1_valid_nested_container_still_accepted_and_refunded(cap, kind):
-    inner = _zip({"m.pdf": PDF + b"x" * 40_000})
+    leaf = PDF + b"x" * 40_000
+    inner = _zip({"m.pdf": leaf})
+    tar = _tar({"i.zip": inner})
     budget = archives._new_budget()
     if kind == "zip":
         out = archives.extract_zip_to_structure(_zip({"i.zip": inner}), _budget=budget)
     elif kind == "tar":
-        out = archives.extract_tar_to_structure(_tar({"i.zip": inner}), _budget=budget)
+        out = archives.extract_tar_to_structure(tar, _budget=budget)
     else:
-        out = archives.extract_tar_to_structure(gzip.compress(_tar({"i.zip": inner})), _budget=budget)
+        out = archives.extract_tar_to_structure(gzip.compress(tar), _budget=budget)
     assert "m.pdf" in _names(out)
     assert budget.bytes <= CAP
+    # zip/tar: the charge for i.zip is refunded once it opens as a container; only the leaf stays
+    # charged (observed 40012). tgz: the gzip stream is charged once at its inflated tar size
+    # (observed 51200) and the member inside it adds nothing; the leaf is charged as before.
+    expected = {"zip": len(leaf), "tar": len(leaf), "tgz": len(tar) + len(leaf)}[kind]
+    assert budget.bytes == expected
 
 
 def test_b1_nested_tar_in_zip_accepted(cap):

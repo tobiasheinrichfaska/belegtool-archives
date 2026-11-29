@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: Copyright (C) 2026 Tobias Heinrich
 """Container extraction: turn a .zip / .tar / .eml / .msg into a nested
-structure of importable members. Carries the zip/tar bomb guards (member-count +
-uncompressed-size caps).
+structure of importable members.
 
 Converting a member (image / Office / HTML ... -> PDF) is NOT done here: the host
 injects a ``convert_member(content: bytes, name: str) -> bytes | io.BytesIO`` callable
@@ -10,10 +9,15 @@ injects a ``convert_member(content: bytes, name: str) -> bytes | io.BytesIO`` ca
 (passed through); everything else degrades to "nicht importierbar".
 
 A member that is itself a container (a nested .zip/.tar/.eml/.msg) is **recursed**
-into rather than degraded to "nicht importierbar" (#12). Recursion is
-**depth-bounded** (``_ARCHIVE_MAX_DEPTH`` — anti zip-quine) and the bomb budget
-(decoded bytes + member count) is **shared across all nesting levels** via a
-:class:`_Budget` so nested containers cannot compound the per-container caps.
+into rather than degraded to "nicht importierbar" (#12). The guards are shared by all
+nesting levels of one import through a :class:`_Budget`, so nested containers cannot
+compound the caps:
+
+- decoded bytes (``_ARCHIVE_MAX_UNCOMPRESSED_BYTES``) and materialized members (``_ARCHIVE_MAX_MEMBERS``);
+- total work (bytes read or inflated, never refunded), ``_ARCHIVE_WORK_FACTOR`` times the byte cap;
+- the top-level input container, ``_ARCHIVE_MAX_INPUT_BYTES_FACTOR`` times the byte cap, checked before parsing;
+- nesting depth (``_ARCHIVE_MAX_DEPTH``, anti zip-quine) and total folder depth (``_MAX_TOTAL_FOLDER_DEPTH``);
+- compressed tar streams per tar (``_MAX_TAR_STREAMS``) and EML pre-scan limits (``_EML_*``).
 """
 
 import io
@@ -1018,7 +1022,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
         try:
             return {"name": name, "content": _check_pdf(_convert(budget, content, name))}
         except Exception as e:
-            logger.warning("Anhang '%s' nicht importierbar: %s", name, e)
+            logger.warning("Anhang nicht importierbar: %s", e)  # no file name in logs (PII)
             return _not_importable(name, reason=str(e))
 
     def _msg_children(message, depth: int, folder_depth: int) -> List[Dict[str, Any]]:

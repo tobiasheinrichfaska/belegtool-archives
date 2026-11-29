@@ -1,8 +1,8 @@
 # Contributing to belegtool-archives
 
-`belegtool-archives` (container extraction (ZIP/TAR/EML/MSG)) is developed in the [DigitalerUnterlagenOrdner](https://github.com/tobiasheinrichfaska/DigitalerUnterlagenOrdner) repository and licensed under AGPL-3.0-or-later (see [LICENSE](LICENSE) and [COPYING](COPYING)). Bug reports, ideas and pull requests are welcome; please add tests with your change (`pytest` in this directory).
+`belegtool-archives` (container extraction (ZIP/TAR/EML/MSG)) is developed in this repository. It was originally extracted from the [DigitalerUnterlagenOrdner](https://github.com/tobiasheinrichfaska/DigitalerUnterlagenOrdner) repository (see the README) and is licensed under AGPL-3.0-or-later (see [LICENSE](LICENSE) and [COPYING](COPYING)). Bug reports, ideas and pull requests are welcome; please add tests with your change (`pytest` in this directory).
 
-The agreement below is copied verbatim from the main repository's `CONTRIBUTING.md` so that it travels with this package when it is extracted into its own repository. It applies to every contribution to this package.
+The agreement below is copied verbatim from the main repository's `CONTRIBUTING.md`. It applies to every contribution to this package.
 
 ---
 

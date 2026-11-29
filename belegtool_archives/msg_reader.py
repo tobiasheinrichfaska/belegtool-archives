@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: Copyright (C) 2026 Tobias Heinrich
-"""Own Outlook ``.msg`` reader on ``olefile`` (BSD-2) + ``compressed-rtf`` (MIT) — replaces ``extract-msg``
-(GPLv3) and its LGPL dependency RTFDE. Reads only what the importer needs: subject, sent date, the body in
-the order HTML > plain text > RTF, and the attachments (by value, embedded message). Never imports the host.
+"""Own Outlook ``.msg`` reader on ``olefile`` (BSD-2-Clause) + ``compressed-rtf`` (MIT). Reads only what the
+importer needs: subject, sent date, the body in the order HTML > plain text > RTF, and the attachments (by
+value, embedded message). It imports no host code.
 
 Format references: MS-OXMSG (message layout, property streams), MS-OXPROPS (tags), MS-OXRTFCP (compressed
-RTF), MS-CFB (via olefile). Behaviour deliberately mirrors what the extract-msg based importer produced — see
-``tests/test_msg_parity.py``; where it differs on purpose see ``tests/test_msg_reader.py`` and the README.
+RTF), MS-CFB (via olefile). Behaviour shared with the earlier extract-msg based reader is pinned in
+``tests/test_msg_parity.py``; deliberate differences are commented where they are made and listed in the README.
 
 Robustness: every failure of the container surfaces as :class:`MsgError` (a ``ValueError``); nothing here loops
 on file-controlled data without a bound (olefile detects FAT/directory cycles itself), stream sizes are read
-from the directory and checked BEFORE a stream is loaded, and compressed RTF is bounded by its input size.
+from the directory and checked BEFORE a stream is loaded, and compressed RTF is bounded on both sides: its input
+by ``MAX_RTF_BYTES`` and its decoded output by ``MAX_RTF_OUTPUT_BYTES``, which is checked while decoding.
 """
 import datetime as _dt
 import html as _html
@@ -35,11 +36,13 @@ from . import codepages, rtf_deencap
 MAX_BODY_BYTES = 64 * 1024 * 1024
 #: Largest ``__properties_version1.0`` stream of a root or embedded message (real ones are a few KB).
 MAX_PROPS_BYTES = 4 * 1024 * 1024
+#: Largest ``__properties_version1.0`` stream of one attachment storage (a larger one counts as unknown properties).
+MAX_ATTACHMENT_PROPS_BYTES = 1 << 20
 #: Most property records read from one message stream; further records are ignored.
 MAX_PROPS_RECORDS = 100_000
-#: Compressed RTF may inflate ~8x; bound its (compressed) input so the output stays far below the bomb cap.
+#: Largest compressed RTF stream (PidTagRtfCompressed) that is read: the input side of the RTF guard.
 MAX_RTF_BYTES = 32 * 1024 * 1024
-#: Largest RTF the decompressor produces. Enforced WHILE decoding, so a lying ``raw_size`` header cannot bypass it.
+#: Largest decompressed RTF. Enforced WHILE decoding, so a lying ``raw_size`` header cannot bypass it.
 MAX_RTF_OUTPUT_BYTES = 32 * 1024 * 1024
 
 _UNSENT = 0x8                      # PidTagMessageFlags MSGFLAG_UNSENT
@@ -156,7 +159,8 @@ class MsgAttachment:
         self._path = owner._prefix + [storage]
         ole = owner._ole
         try:
-            props = _parse_props(owner._stream_path(self._path + ["__properties_version1.0"], cap=1 << 20), 8)
+            props = _parse_props(owner._stream_path(self._path + ["__properties_version1.0"],
+                                                    cap=MAX_ATTACHMENT_PROPS_BYTES), 8)
         except MsgError:                              # truncated or oversized: props unknown, the data stream decides
             props = {}
         self._method = (_int32(props, 0x3705) or 0) & 7

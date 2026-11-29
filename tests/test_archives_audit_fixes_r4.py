@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Tobias Heinrich
 """Regression tests, audit round 4 (E1 phantom text stub, E2 duplicate leaf names, E3 charset fallback,
 Z1 nested container double charge, Z2 tar entry cap counts only files)."""
+import gzip
 import io
+import random
 import tarfile
 import zipfile
 from email.message import EmailMessage
@@ -120,39 +122,50 @@ def _zip(members: dict, stored=True) -> bytes:
 
 
 def _rand(n):
-    import os
-    return os.urandom(n)
+    # Seeded, so the member sizes and contents are the same on every run.
+    return random.Random(1234).randbytes(n)
 
 
 @pytest.mark.parametrize("kind", ["zip", "tar"])
 def test_z1_nested_zip_member_not_charged_twice(monkeypatch, kind):
     monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 130_000)
-    inner = _zip({"m.pdf": PDF + _rand(54_000)})
+    leaf = PDF + _rand(54_000)
+    inner = _zip({"m.pdf": leaf})
+    budget = archives._new_budget()
     if kind == "zip":
-        out = archives.extract_zip_to_structure(_zip({"inner.zip": inner}))
+        out = archives.extract_zip_to_structure(_zip({"inner.zip": inner}), _budget=budget)
     else:
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tf:
             ti = tarfile.TarInfo("inner.zip")
             ti.size = len(inner)
             tf.addfile(ti, io.BytesIO(inner))
-        out = archives.extract_tar_to_structure(buf.getvalue())
+        out = archives.extract_tar_to_structure(buf.getvalue(), _budget=budget)
     names = _names(out)
     assert "m.pdf" in names, names
     assert not any("nicht importierbar" in n for n in names)
+    # The charge for inner.zip is refunded once it opens as a container; only the stored leaf
+    # (len(leaf) bytes, observed 54012) stays charged.
+    assert budget.bytes == len(leaf)
 
 
 def test_z1_nested_zip_in_tgz_charged_once(monkeypatch):
     monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 130_000)
-    import gzip
-    inner = _zip({"m.pdf": PDF + _rand(54_000)})
+    leaf = PDF + _rand(54_000)
+    inner = _zip({"m.pdf": leaf})
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
         ti = tarfile.TarInfo("inner.zip")
         ti.size = len(inner)
         tf.addfile(ti, io.BytesIO(inner))
-    names = _names(archives.extract_tar_to_structure(gzip.compress(buf.getvalue())))
+    tar = buf.getvalue()
+    budget = archives._new_budget()
+    names = _names(archives.extract_tar_to_structure(gzip.compress(tar), _budget=budget))
     assert "m.pdf" in names, names
+    # The gzip stream is charged once at its inflated tar size (headers and padding included, observed
+    # 61440). The inner zip member lies inside that charge and adds nothing; the stored leaf is charged
+    # when it is read (observed 54012). Total observed: 115452.
+    assert budget.bytes == len(tar) + len(leaf)
 
 
 def test_z1_zip_chain_cannot_exceed_cap(monkeypatch):
