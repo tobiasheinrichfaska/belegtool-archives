@@ -302,3 +302,57 @@ def test_unmapped_codepage_id_falls_back_to_windows_1252():
     tree["__properties_version1.0"] = tree["__properties_version1.0"][:32] + _props([(0x3FFD0003, 99999)], 0)
     tree["__substg1.0_1000001E"] = b"\x93Angebot\x94"
     assert msg_reader.open_msg(cfb(tree)).text_body == "\u201cAngebot\u201d"
+
+
+# --- R5: an RTF-only body takes the message code page (PidTagMessageCodepage) when the RTF has no \ansicpg ----------
+
+def _rtf_only_message(rtf: bytes, codepage=None):
+    extra = [] if codepage is None else [(0x3FFD0003, codepage)]
+    tree = message_tree("S", None, rtf=lzfu_compressed(rtf), extra_props=extra)
+    return msg_reader.open_msg(cfb(tree))
+
+
+def test_rtf_only_message_decodes_with_message_codepage():
+    message = _rtf_only_message(b"{\\rtf1\\fromtext \\'e8}", 1250)
+    assert message.text_body == "č"
+
+
+def test_rtf_only_message_without_codepage_property_stays_cp1252():
+    assert _rtf_only_message(b"{\\rtf1\\fromtext \\'e8}", None).text_body == "è"
+
+
+def test_explicit_ansicpg_in_rtf_beats_message_codepage():
+    message = _rtf_only_message(b"{\\rtf1\\ansicpg1252\\fromtext \\'e8}", 1250)
+    assert message.text_body == "è"
+
+
+# --- codepages: new ids resolve to the intended codec; unknown ids keep the caller's fallback -----------------------
+
+import codecs  # noqa: E402
+
+from belegtool_archives import codepages  # noqa: E402
+
+
+@pytest.mark.parametrize("cp, expected", [
+    (20936, "gb2312"), (51936, "gb2312"), (51949, "euc_kr"), (20949, "euc_kr"), (52936, "hz"),
+    (50221, "iso2022_jp"), (50222, "iso2022_jp"), (37, "cp037"), (65000, "utf_7"),
+    (10004, "mac_arabic"), (10006, "mac_greek"), (10007, "mac_cyrillic"), (10010, "mac_romanian"),
+    (10029, "mac_latin2"), (10079, "mac_iceland"), (10081, "mac_turkish"), (10082, "mac_croatian"),
+])
+def test_new_codepage_ids_resolve_to_intended_codec(cp, expected):
+    name = codepages.codec_for(cp, fallback="latin-1")
+    assert name != "latin-1"
+    assert codecs.lookup(name).name == codecs.lookup(expected).name
+
+
+def test_existing_codepage_mappings_unchanged():
+    assert codepages.codec_for(936, fallback="latin-1") == "gbk"
+    assert codepages.codec_for(950, fallback="latin-1") == "big5"
+    assert codepages.codec_for(50220, fallback="latin-1") == "iso2022_jp"
+    assert codepages.codec_for(1250, fallback="latin-1") == "cp1250"
+
+
+@pytest.mark.parametrize("fallback", ["cp1252", "latin-1"])
+def test_unknown_codepage_id_uses_given_fallback(fallback):
+    assert codepages.codec_for(99999, fallback=fallback) == fallback
+    assert codepages.codec_for(99998, fallback=fallback) == fallback

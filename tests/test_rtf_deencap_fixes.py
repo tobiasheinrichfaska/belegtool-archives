@@ -282,3 +282,38 @@ def test_htmltag_inside_pict_does_not_leak():
 def test_htmltag_at_top_level_still_emits():
     data = b"{\\rtf1\\fromhtml1 {\\*\\htmltag64 <p>ok</p>}}"
     assert deencapsulate(data) == ("html", b"<p>ok</p>")
+
+
+# --- R4: a backslash before a line break is \par ----------------------------------------------------------------------
+
+def test_backslash_newline_is_par_in_text_mode():
+    assert deencapsulate(b"{\\rtf1\\fromtext A\\\nB}") == ("text", "A\r\nB")
+
+
+def test_backslash_crlf_is_par_in_text_mode():
+    assert deencapsulate(b"{\\rtf1\\fromtext A\\\r\nB}") == ("text", "A\r\nB")
+
+
+def test_backslash_bare_cr_is_par_in_text_mode():
+    assert deencapsulate(b"{\\rtf1\\fromtext A\\\rB}") == ("text", "A\r\nB")
+
+
+def test_backslash_newline_in_html_mode_behaves_like_par():
+    newline = deencapsulate(b"{\\rtf1\\fromhtml1 <p>A\\\nB</p>}")
+    par = deencapsulate(b"{\\rtf1\\fromhtml1 <p>A\\par B</p>}")
+    assert newline == ("html", b"<p>AB</p>")
+    assert par == ("html", b"<p>AB</p>")
+
+
+# --- R5: the message code page applies when the RTF has no \ansicpg ----------------------------------------------------
+
+def test_default_cp_decodes_ansi_escape_when_header_has_no_ansicpg():
+    assert deencapsulate(b"{\\rtf1\\fromtext \\'e8}", default_cp=1250) == ("text", "č")
+
+
+def test_no_default_cp_keeps_cp1252():
+    assert deencapsulate(b"{\\rtf1\\fromtext \\'e8}") == ("text", "è")
+
+
+def test_explicit_ansicpg_beats_default_cp():
+    assert deencapsulate(b"{\\rtf1\\ansicpg1252\\fromtext \\'e8}", default_cp=1250) == ("text", "è")

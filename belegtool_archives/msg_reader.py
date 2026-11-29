@@ -319,11 +319,24 @@ class MsgMessage:
         return self._cache["rtf"]
 
     @property
+    def _message_codepage(self) -> Optional[int]:
+        """PidTagMessageCodepage of this message, else of its parent (as for _encoding); None if absent."""
+        msg: Optional["MsgMessage"] = self
+        while msg is not None:
+            cp = _int32(msg._props, 0x3FFD)
+            if cp:
+                return cp
+            msg = msg._parent
+        return None
+
+    @property
     def _deencapsulated(self):
         if "deencap" not in self._cache:
             rtf = self.rtf_body
             try:
-                self._cache["deencap"] = rtf_deencap.deencapsulate(rtf) if rtf else None
+                # An RTF without \ansicpg takes the message's code page, not cp1252.
+                self._cache["deencap"] = (rtf_deencap.deencapsulate(rtf, default_cp=self._message_codepage)
+                                          if rtf else None)
             except Exception:
                 self._cache["deencap"] = None
         return self._cache["deencap"]

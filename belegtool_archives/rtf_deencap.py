@@ -26,7 +26,7 @@ _TOKEN = re.compile(
     rb"|\\(?P<word>[A-Za-z]{1,32})(?P<param>-?\d{1,10})? ?"
     rb"|\\'(?P<hex>[0-9A-Fa-f]{2})"
     rb"|\\(?P<sym>[^A-Za-z0-9\r\n])"
-    rb"|\\(?P<nl>\r?\n)"
+    rb"|\\(?P<nl>\r\n|\r|\n)"
     rb"|(?P<text>[^\\{}]+)")
 
 # Groups whose content is never body text.
@@ -52,10 +52,13 @@ class _State:
         return _State(self.htmlrtf, self.skip, self.tag, False, self.uc, 0)
 
 
-def _kind(rtf: bytes) -> Tuple[Optional[str], int]:
-    """('html' | 'text' | None, ANSI code page) from the RTF header control words."""
+def _kind(rtf: bytes, default_cp: Optional[int] = None) -> Tuple[Optional[str], int]:
+    """('html' | 'text' | None, ANSI code page) from the RTF header control words.
+
+    The code page is ``\\ansicpg`` from the header; without one, ``default_cp`` (the message's code page) or 1252.
+    """
     head = rtf[:2048]
-    cp = 1252
+    cp = 1252 if default_cp is None else default_cp
     m = re.search(rb"\\ansicpg(\d{1,5})", head)
     if m:
         cp = int(m.group(1))
@@ -68,13 +71,14 @@ def _kind(rtf: bytes) -> Tuple[Optional[str], int]:
     return None, cp
 
 
-def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
+def deencapsulate(rtf: bytes, default_cp: Optional[int] = None) -> Optional[Tuple[str, Union[bytes, str]]]:
     """``("html", bytes)`` / ``("text", str)`` for an encapsulated RTF body, else ``None``.
 
     The HTML bytes keep the RTF's own code page (``\\'e4`` becomes the single byte 0xE4, exactly as the
-    ``<meta charset>`` inside the encapsulated tags says); the plain text is decoded.
+    ``<meta charset>`` inside the encapsulated tags says); the plain text is decoded. The code page is the RTF's
+    ``\\ansicpg`` if it has one, else ``default_cp`` (Outlook's PidTagMessageCodepage), else cp1252.
     """
-    kind, cp = _kind(rtf)
+    kind, cp = _kind(rtf, default_cp)
     if kind is None:
         return None
     codec = _codec(cp)
@@ -209,6 +213,11 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
                     out.append("\xa0")
                 else:
                     emit_bytes(_CTRL_SYMBOLS.get(sym, b""))
+        elif kind_ == "nl":
+            # A backslash before a line break is \par (a bare CR, CRLF or LF all count).
+            if not html and not st.skip:
+                brk()
+                out.append("\r\n")
         elif kind_ == "text":
             text = m.group("text").replace(b"\r", b"").replace(b"\n", b"")
             if st.fb:
