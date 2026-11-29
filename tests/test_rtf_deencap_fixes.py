@@ -20,11 +20,12 @@ def test_multibyte_codepage_hex_escapes_decode_together():
 
 
 def test_hex_bytes_split_by_plain_text_still_decode_separately():
-    # A plain text token between two escapes ends the run; each escape is then decoded on its own.
-    data = rtf(B + b"ansicpg932" + B + b"fromtext ", B + b"'82x" + B + b"'a0")
+    # A plain text token between two escapes ends the run. "!" (0x21) is not a cp932 trail byte, so the lone
+    # lead byte 0x82 stays U+FFFD. (With "x" it would be a valid trail byte and form one character.)
+    data = rtf(B + b"ansicpg932" + B + b"fromtext ", B + b"'82!" + B + b"'a0")
     kind, text = deencapsulate(data)
     assert kind == "text"
-    assert text.startswith(b"\x82".decode("cp932", "replace") + "x")
+    assert text.startswith(b"\x82".decode("cp932", "replace") + "!")
 
 
 def test_surrogate_pair_joins_to_one_code_point():
@@ -223,3 +224,62 @@ def test_unknown_codepage_ids_still_use_the_given_fallback():
     from belegtool_archives import codepages
     assert codepages.codec_for(99998, fallback="cp1252") == "cp1252"
     assert codepages.codec_for(99998) == "latin-1"
+
+
+# --- R1: stateful codecs across runs, and \~ in text mode -----------------------------------------------------------
+
+def test_iso2022_jp_state_spans_hex_runs():
+    data = b"{\\rtf1\\ansicpg50220\\fromtext \\'1b\\'24\\'42\\b0 \\'24\\'22}"
+    assert deencapsulate(data) == ("text", "\u3042")
+
+
+def test_cp50220_state_spans_runs_split_by_control_word():
+    # The shift to JIS X 0208 happens before a \b; the following run must still be read as double-byte.
+    data = b"{\\rtf1\\ansicpg50220\\fromtext \\'1b\\'24\\'42\\b0 \\'24\\'22\\par \\'24\\'22}"
+    assert deencapsulate(data) == ("text", "\u3042\r\n\u3042")
+
+
+def test_lead_byte_before_control_word_is_replacement_in_place():
+    # An unfinished cp932 lead byte before \par becomes U+FFFD before the line break, not after it.
+    data = b"{\\rtf1\\ansicpg932\\fromtext \\'82\\par x}"
+    assert deencapsulate(data) == ("text", "\ufffd\r\nx")
+
+
+def test_tilde_is_nbsp_in_text_mode_for_every_codepage():
+    for cp in (50220, 65001, 932, 1252):
+        data = b"{\\rtf1\\ansicpg%d\\fromtext a\\~b}" % cp
+        assert deencapsulate(data) == ("text", "a\xa0b"), cp
+
+
+def test_tilde_stays_raw_byte_in_html_mode():
+    data = b"{\\rtf1\\ansicpg1252\\fromhtml1 a\\~b}"
+    assert deencapsulate(data) == ("html", b"a\xa0b")
+
+
+# --- R2: bare CR/LF between the halves of a surrogate pair does not split it -----------------------------------------
+
+def test_surrogate_pair_split_by_bare_crlf_with_fallback_char():
+    data = b"{\\rtf1\\fromtext\\uc1\\u55357\\'3f\r\n\\u56832?}"
+    assert deencapsulate(data) == ("text", "\U0001F600")
+
+
+def test_surrogate_pair_split_by_bare_crlf_without_fallback():
+    data = b"{\\rtf1\\fromtext\\uc0\\u55357\r\n\\u56832}"
+    assert deencapsulate(data) == ("text", "\U0001F600")
+
+
+# --- R3: \*\htmltag inside a skipped destination stays skipped -----------------------------------------------------
+
+def test_htmltag_inside_info_does_not_leak():
+    data = b"{\\rtf1\\fromhtml1 {\\info{\\*\\htmltag64 <p>leak</p>}}}"
+    assert deencapsulate(data) is None
+
+
+def test_htmltag_inside_pict_does_not_leak():
+    data = b"{\\rtf1\\fromhtml1 {\\pict{\\*\\htmltag64 <p>leak</p>}}}"
+    assert deencapsulate(data) is None
+
+
+def test_htmltag_at_top_level_still_emits():
+    data = b"{\\rtf1\\fromhtml1 {\\*\\htmltag64 <p>ok</p>}}"
+    assert deencapsulate(data) == ("html", b"<p>ok</p>")

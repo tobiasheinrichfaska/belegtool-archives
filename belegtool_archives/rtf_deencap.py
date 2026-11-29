@@ -13,6 +13,7 @@ It is a *simplified* reading of the spec (htmltag groups + text outside ``\\html
 nested-object handling. Hostile input is bounded: group nesting is capped, tokenizing is a single linear regex
 pass and output size never exceeds the input size.
 """
+import codecs
 import re
 from typing import Optional, Tuple, Union
 
@@ -77,6 +78,7 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
     if kind is None:
         return None
     codec = _codec(cp)
+    dec = codecs.getincrementaldecoder(codec)("replace")
     html = kind == "html"
     out = bytearray() if html else []
     stack = []
@@ -88,17 +90,24 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
         if html:
             out.extend(b)
         else:
-            out.append(b.decode(codec, "replace"))
+            out.append(dec.decode(b))
 
     def flush_bytes():
         if pending:
             emit_bytes(bytes(pending))
             pending.clear()
 
+    def brk():
+        # Output that is not decoded bytes (\par, \tab, \u, \~): a half-read multibyte sequence before it is
+        # invalid by now, so it becomes U+FFFD in place. The decoder's shift state (ISO-2022) is kept.
+        if not html:
+            out.append(dec.decode(b"", True))
+
     def emit_cp(cp: int):
         if html:
             out.extend(b"&#%d;" % cp)
         else:
+            brk()
             out.append(chr(cp))
 
     def flush_hi():
@@ -120,7 +129,7 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
             flush_bytes()
             # Braces do not end a surrogate pair (\u55357?{}\u56832? is one code point), and a \uc fallback token
             # belongs to the pending \u: keep the high surrogate for both.
-            fallback_text = kind_ == "text" and st.fb > 0
+            fallback_text = kind_ == "text" and (st.fb > 0 or not m.group("text").strip(b"\r\n"))
             if not (kind_ == "word" and m.group("word") == b"u") and not fallback_text and kind_ not in ("open", "close"):
                 flush_hi()
         # A starred destination (\*) applies to the very next token only: any token other than a control word
@@ -151,7 +160,7 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
                 # "\*\htmltag64 <body>" lexes as word "htmltag" + param 64; "mhtmltag" and every other
                 # starred destination is dropped.
                 if html and word == b"htmltag":
-                    st.tag, st.skip = True, False
+                    st.tag = True
                 else:
                     st.skip = True
                 continue
@@ -179,8 +188,10 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
                 st.fb = st.uc
             elif not html and not st.skip:
                 if word in (b"par", b"line"):
+                    brk()
                     out.append("\r\n")
                 elif word == b"tab":
+                    brk()
                     out.append("\t")
         elif kind_ == "hex":
             if st.fb:
@@ -193,7 +204,11 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
             if sym == b"*":
                 st.star = True
             elif not st.skip and (not html or st.tag or not st.htmlrtf):
-                emit_bytes(_CTRL_SYMBOLS.get(sym, b""))
+                if sym == b"~" and not html:
+                    brk()
+                    out.append("\xa0")
+                else:
+                    emit_bytes(_CTRL_SYMBOLS.get(sym, b""))
         elif kind_ == "text":
             text = m.group("text").replace(b"\r", b"").replace(b"\n", b"")
             if st.fb:
@@ -208,5 +223,7 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
     flush_hi()
     if html:
         return ("html", bytes(out)) if out else None
+    if not html:
+        out.append(dec.decode(b"", True))
     text = "".join(out)
     return ("text", text) if text else None
