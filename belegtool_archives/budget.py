@@ -11,6 +11,8 @@ Counters
 ``bytes``    retained/decoded bytes, 0 <= bytes <= max_bytes (refundable)
 ``work``     inflated/read bytes, limit ``max_work`` (never refunded)
 ``members``  materialized members/nodes, limit ``max_members`` (never refunded)
+``parse_cost`` model cost of the structured mail-header parses of the WHOLE import (every mail, nested ones
+             included), limit ``max_parse_cost`` (never refunded, monotone)
 
 CHARGING RULES (as implemented in ``archives.py``)
 --------------------------------------------------
@@ -70,6 +72,15 @@ Mail attachment (EML / MSG data)        len(data), only if          len(data)   
                                         ``fits`` (bytes AND work)
 Member / stub node                      -                           -                           ``members`` +1 per
                                                                                                 node; never refunded
+Structured mail header fetch            -                           -                           ``parse_cost`` += the
+(``_GuardedHeaderRegistry``, every                                                              model cost of the
+mail of the import, nested too)                                                                 fetch (``archives.
+                                                                                                _header_cost``) BEFORE
+                                                                                                it is parsed; never
+                                                                                                refunded, also not for
+                                                                                                a refused fetch or a
+                                                                                                mail that degrades to a
+                                                                                                stub
 =====================================  ==========================  ==========================  ==================
 
 INVARIANTS
@@ -80,6 +91,8 @@ INVARIANTS
 * ``work`` is monotone non-decreasing (``take_work`` ignores negative values).
 * A refund never exceeds the charge it reverses (``refund`` is given the member's own
   charge and clamps at 0), and only a member that opened as a real container is refunded.
+* ``parse_cost`` is monotone non-decreasing (``take_parse_cost`` ignores negative values); a nested mail can
+  neither reset nor refund it, so N nested mails cost N mails' worth against ONE budget.
 * ``read_room`` = min(bytes_remaining, work_remaining) caps every single read.
 * The multi-stream tar loop re-evaluates its room per stream (what it inflated is charged only at the end, so it counts as
   spoken for): ``work`` never ends above ``max_work`` through it; the work-limit error is raised before it would.
@@ -116,7 +129,7 @@ class _Budget:
     """
 
     def __init__(self, max_bytes: int, max_members: int, max_depth: int,
-                 convert_member: Optional[ConvertMember] = None, *, max_work: int):
+                 convert_member: Optional[ConvertMember] = None, *, max_work: int, max_parse_cost: int = 0):
         self.convert_member = convert_member
         self.max_bytes = max_bytes
         self.max_members = max_members
@@ -125,6 +138,8 @@ class _Budget:
         self.members = 0
         self.max_work = max_work  # caller passes _ARCHIVE_WORK_FACTOR * max_bytes, read at call time
         self.work = 0  # total inflated/read bytes, never refunded
+        self.max_parse_cost = max_parse_cost  # caller passes archives._EML_COST_BUDGET, read at call time
+        self.parse_cost = 0  # summed model cost (us) of all structured mail-header parses of the import, never refunded
 
     @property
     def bytes_remaining(self) -> int:
@@ -146,6 +161,13 @@ class _Budget:
 
     def take_work(self, n: int) -> None:
         self.work += max(0, n)
+
+    @property
+    def parse_room(self) -> int:
+        return max(0, self.max_parse_cost - self.parse_cost)
+
+    def take_parse_cost(self, n: int) -> None:
+        self.parse_cost += max(0, n)
 
     def fits(self, n: int) -> bool:
         return not self.would_exceed(n) and self.work + n <= self.max_work

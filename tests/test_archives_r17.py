@@ -45,8 +45,8 @@ def registries(monkeypatch):
     orig_cls = archives._GuardedHeaderRegistry
 
     class Recording(orig_cls):
-        def __init__(self):
-            super().__init__()
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
             regs.append(self)
     monkeypatch.setattr(archives, "_GuardedHeaderRegistry", Recording)
     orig_call = hreg.HeaderRegistry.__call__
@@ -86,14 +86,14 @@ def test_cost_grows_quadratically_for_garbage_and_stays_small_for_legit_values()
     g1 = archives._header_cost("content-type", "@ " * 2048)
     g2 = archives._header_cost("content-type", "@ " * 4096)
     assert 3.5 < g2 / g1 < 4.2                               # ~ n^2
-    assert archives._header_cost("content-transfer-encoding", "@ " * 8000) > archives._EML_COST_BUDGET // 3
-    assert archives._header_cost("subject", "=? " * 2700) < archives._EML_COST_BUDGET // 20   # light class
+    assert archives._header_cost("content-transfer-encoding", "@ " * 8000) > archives._EML_COST_BUDGET_PER_MAIL // 3
+    assert archives._header_cost("subject", "=? " * 2700) < archives._EML_COST_BUDGET_PER_MAIL // 20   # light class
 
 
 def test_constants_state_the_calibration():
     assert archives._EML_MAX_HEADER_GROUP == 16 * 1024
     assert archives._EML_SUBJECT_PARSE_MAX == 8 * 1024
-    assert archives._EML_COST_BUDGET == 9_000_000
+    assert archives._EML_COST_BUDGET_PER_MAIL == 9_000_000
 
 
 def test_oversized_garbage_is_refused_by_the_value_cap_at_real_constants(registries):
@@ -163,7 +163,7 @@ def test_legit_many_parts_stay_far_below_the_budget_at_real_constants(registries
     assert regs[0].fetches / n < 14                          # measured: 14 fetches of CT+CD per part we handle, ~8 on average at 5000 parts
     # 5000 parts with Content-Type + Content-Disposition (~130 B each; measured end to end: 2.5M of 9M, 2.5 s) must pass:
     # extrapolated from 1000 parts (the per-part cost only falls with more parts: the member cap cuts our own accesses)
-    assert 5000 * per_part_cost < 0.75 * archives._EML_COST_BUDGET, per_part_cost
+    assert 5000 * per_part_cost < 0.75 * archives._EML_COST_BUDGET_PER_MAIL, per_part_cost
 
 
 def test_legit_rfc2231_attachment_names_stay_far_below_the_budget(registries):
@@ -176,7 +176,7 @@ def test_legit_rfc2231_attachment_names_stay_far_below_the_budget(registries):
     assert cont.count(b"filename*") >= 12
     archives.extract_email_to_structure(
         _count_parts(n, cd=lambda i: b"attachment" + cont), _recorder()[1])
-    assert 500 * regs[0].cost / n < 0.75 * archives._EML_COST_BUDGET, regs[0].cost / n
+    assert 500 * regs[0].cost / n < 0.75 * archives._EML_COST_BUDGET_PER_MAIL, regs[0].cost / n
 
 
 def test_a_300_cid_newsletter_and_a_20_param_content_type_pass(registries):
@@ -187,7 +187,7 @@ def test_a_300_cid_newsletter_and_a_20_param_content_type_pass(registries):
     ctype20 = b'Content-Type: multipart/mixed; boundary="B"' + b"".join(b'; x-param-%d="value %d"' % (i, i) for i in range(20))
     seen, conv = _recorder()
     archives.extract_email_to_structure(_mixed(imgs, ctype20), conv)
-    assert regs[0].cost < 0.75 * archives._EML_COST_BUDGET
+    assert regs[0].cost < 0.75 * archives._EML_COST_BUDGET_PER_MAIL
 
 
 def test_a_60kb_subject_is_truncated_for_parsing_and_never_refuses_the_mail(registries):
@@ -212,7 +212,7 @@ def test_registry_retains_nothing_between_fetches():
         reg("Content-Type", "text/plain; charset=utf-8; x=%d" % i)
         reg("Subject", "=?utf-8?q?ab?= " * 100)
     assert reg.fetches == 100
-    assert set(vars(reg)) - {"registry", "base_class", "default_class", "use_default_map"} == {"cost", "fetches"}
+    assert set(vars(reg)) - {"registry", "base_class", "default_class", "use_default_map"} == {"cost", "fetches", "budget"}   # budget = the import's shared counter, not a memo
     assert len(reg.registry) == table                                    # the stdlib's own name -> class table, not our headers
 
 

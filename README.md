@@ -223,7 +223,8 @@ header factory that charges each fetch and refuses a value **before** the standa
   parser: measured up to 1.4e-8 s * n^2); a legitimate value has `d/n` of 0.1 to 0.3 (`application/pdf; name="invoice.pdf"` costs ~100,
   measured 46; a 12-continuation RFC 2231 file name ~1.6 ms per fetch);
 - one value may have at most 16 KiB (legitimate maxima: a 255-character RFC 2231 name in 12 pieces ~1.5 KB, a boundary 70 characters);
-- all fetches of one mail together may cost 9 000 000 (9 s). Nothing is memoized: a repeated value is charged again, and no parse tree is
+- all fetches of one mail together may cost 9 000 000 (9 s, `_EML_COST_BUDGET_PER_MAIL`), and all fetches of the WHOLE import (every mail, nested
+  ones included) together 30 000 000 (30 s, `_EML_COST_BUDGET`, counter `_Budget.parse_cost`, never refunded). Nothing is memoized: a repeated value is charged again, and no parse tree is
   kept. Measured: 5000 parts with `Content-Type` + `Content-Disposition` cost 2.5 M, 500 attachments with 12-piece names ~3 M, a newsletter with 300
   `cid` images or a `Content-Type` with 20 parameters are far below. The worst accepted attack shapes parse for at most about 9 s (table in the
   audit notes: 0.5 to 16 KiB garbage values, all of them below the budget in model and measurement);
@@ -234,7 +235,10 @@ header factory that charges each fetch and refuses a value **before** the standa
   every header line over 78 characters through the structured parser (a 1 MiB unfolded `To:` = 29 s). Only the line separator is normalised.
 
 A header line that nobody reads is never parsed and is not counted. A violation raises the same `ValueError` as the pre-scan limits (top-level `.eml`)
-or becomes the stub's reason (nested `.eml`); the texts are in [Error messages](#error-messages). The budget is per mail: every nested mail has its own.
+or becomes the stub's reason (nested `.eml`); the texts are in [Error messages](#error-messages). The cost is charged to ONE budget per import (see the charging table in `budget.py`): 500 nested garbage mails cannot cost 500 times 9 s. Once the
+import's 30 s are used up, every later nested mail degrades to a stub (reason: the `Parse-Aufwand` text) and the mails that were imported before it stay;
+a top-level `.eml` whose nested mails used the budget up is refused as a whole (`ValueError`, same text). Realistic imports are far below: at most 500
+members, measured ~0.8 M for 500 members with ordinary headers, so the shared budget has >= 20x headroom.
 
 **Boundary recovery:** a `multipart/*` whose declared boundary is missing, empty, wrong, or a token the standard library does not read unquoted
 (`boundary=B1X'`, `boundary=B/@X`, `=_Part$1`) is not split by the parser. The importer then takes the FIRST line of the body that starts with `--`
@@ -244,7 +248,14 @@ printable ASCII characters without space (any of them, `@ $ !` included) and con
 set (quoted) and the part parsed again; with at least one part the mail is imported normally and **no stub is added**. Any error during recovery (e.g. a
 parameter value with a line-breaking character such as form feed, U+0085, U+2028, which are dropped from re-set parameters) falls back to the raw text
 body plus the `MIME-Struktur nicht lesbar` stub. Each part is tried once, at most 50 parts per mail, and together the re-parsed parts may not exceed about
-twice the size of the mail.
+four times the size of the mail, and recovery is tried on at most 8 nesting levels. When it gives up on one of these bounds and the mail's own top
+level was a broken multipart, the repairs are dropped: raw text body plus the `MIME-Struktur nicht lesbar` stub (never a mail with neither); a broken
+part below a sound top level that cannot be recovered stays a stub.
+
+**Delivery reports:** the parser creates one sub-message per blank line inside a `message/delivery-status` part (2.9 M blank lines = 25 s and
+858 MB). A mail whose raw bytes mention `message/delivery-status` (case-insensitive) and that has more than 100 000 empty lines (`_EML_MAX_DSN_BLANK_LINES`)
+is refused before parsing: `ValueError` for a top-level `.eml`, a stub for a nested one. A normal bounce with an attached original (even of 50k lines)
+has a few hundred. Mails that do not mention the token are not subject to this rule.
 
 **Other notes:**
 
@@ -282,7 +293,9 @@ twice the size of the mail.
 | MSG: properties of a message / of one attachment | 4 MB / 1 MB |
 | EML: lines in one mail | 12 000 000 |
 | MSG: RTF specials (`{`, `}`, `\`) per body | 2 000 000 (more: the plain text body, else the raw `.rtf`, is used); each decode charges 256 work bytes per special |
-| EML: parsed header value / header cost per mail | 16 KiB / 9 000 000 (model microseconds) |
+| EML: parsed header value / header cost per mail / per import | 16 KiB / 9 000 000 / 30 000 000 (model microseconds) |
+| EML: empty lines in a mail that mentions `message/delivery-status` | 100 000 |
+| EML: recovery of broken multiparts: nesting levels / re-parsed bytes | 8 / 4 x the mail size |
 
 Declared sizes (ZIP, TAR) are only a cheap pre-check. The bytes that actually decode are charged to the budget.
 
@@ -297,7 +310,8 @@ Declared sizes (ZIP, TAR) are only a cheap pre-check. The bytes that actually de
 - `ZIP-Archiv würde unkomprimiert <size> belegen (Limit: ...)`, `TAR-Archiv würde unkomprimiert ...`, `... überschreitet beim Entpacken das Limit von ...`
   and `... Gesamtmenge entpackter Daten überschreitet das Limit (...)`: declared or actual size over the byte or work cap.
 - `Container zu groß (Limit: ...)`: the top-level input is over twice the byte cap.
-- `E-Mail hat zu viele Zeilen (> 12000000)`, `E-Mail enthält zu viele Teile (> 10000)`, `E-Mail enthält zu viele Kopfzeilen mit strukturierten Feldern (> 9000 ms Parse-Aufwand)` (the figure was `2048 KiB` before the cost model),
+- `E-Mail hat zu viele Zeilen (> 12000000)`, `E-Mail enthält zu viele Teile (> 10000)`, `E-Mail enthält zu viele Kopfzeilen mit strukturierten Feldern (> 9000 ms Parse-Aufwand)` (the figure is 30000 when the import's shared budget ran out; it was `2048 KiB` before the cost model),
+  `E-Mail enthält zu viele Leerzeilen in einem Zustellbericht (> 100000)`,
   `E-Mail enthält einen zu langen Kopfzeilenblock (> <n> KiB)`. The text about too many parameters (`> 200`) is gone: the cost model subsumes it.
 - `MSG-Unterstützung nicht installiert (optionale Pakete olefile, compressed-rtf)`: a top-level `.msg` without the extra `msg`.
 - `Pfad ist keine reguläre Datei`, `Datei nicht gefunden oder nicht lesbar`: path arguments.

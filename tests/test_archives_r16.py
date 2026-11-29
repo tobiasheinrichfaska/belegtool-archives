@@ -101,7 +101,10 @@ def test_digest_attack_at_real_constants(with_part_headers):
 
 def test_digest_subparts_are_rejected_by_the_summed_budget(small, monkeypatch):
     monkeypatch.setattr(archives, "_EML_MAX_HEADER_GROUP", 100_000)
-    monkeypatch.setattr(archives, "_EML_COST_BUDGET", 130_000)
+    # ADAPTED (shared import budget): the sum is the PER-MAIL cap now; the `small` fixture's shared budget (4 ms) is lifted, as the
+    # nested mails of the digest re-parse and would charge it too
+    monkeypatch.setattr(archives, "_EML_COST_BUDGET", 30_000_000)
+    monkeypatch.setattr(archives, "_EML_COST_BUDGET_PER_MAIL", 130_000)
     parts = [_heavy(120, b"%d" % i) for i in range(8)]       # distinct; each ~700 bytes, ~4.4 ms of model cost per fetch (3 parts ~67 ms, 8 parts ~177 ms in all)
     assert _rejected(_digest(parts))
     assert not _rejected(_digest(parts[:3]))                 # well below the budget
@@ -281,15 +284,19 @@ def test_recovery_count_is_capped(monkeypatch):
     assert sum("MIME-Struktur nicht lesbar" in n for n in names) == 2    # 2 recovered, 2 left as stubs
 
 
-def test_recovery_cost_is_bounded_by_about_two_reparses_of_the_mail():
+def test_recovery_cost_is_bounded_by_the_reparse_factor(monkeypatch):
+    # ADAPTED (audit pass 4): the allowance is 4x the mail size now (_EML_RECOVERY_REPARSE_FACTOR); the old figure (2x) is
+    # patched in to keep this scenario, and giving up now falls back to raw text + stub instead of the stub alone.
+    monkeypatch.setattr(archives, "_EML_RECOVERY_REPARSE_FACTOR", 2)
     def level(k, inner):
         return f'--A{k}\r\nContent-Type: multipart/mixed; boundary="W{k}"\r\n\r\n{inner}\r\n--A{k}--\r\n'
     innermost = "--A4\r\nContent-Type: text/plain\r\n\r\n" + "x" * 5000 + "\r\n--A4--"
     body = level(1, level(2, level(3, innermost)))
     raw = (HDR.decode() + 'Content-Type: multipart/mixed; boundary="W0"\r\n\r\n' + body).encode()
     names = _names(archives.extract_email_to_structure(raw, _recorder()[1]))
-    # top level and the first nested level are recovered (about 2 x the mail's size), the third is refused: a stub
+    # top level and the first nested level are recovered (about 2 x the mail's size), the third is refused: raw text + stub
     assert sum("MIME-Struktur nicht lesbar" in n for n in names) == 1, names
+    assert any(n.endswith(".txt") for n in names), names
 
 
 def test_valid_multipart_is_untouched_by_recovery(monkeypatch):
