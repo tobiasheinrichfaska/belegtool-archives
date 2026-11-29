@@ -25,13 +25,24 @@ _CHILD = textwrap.dedent("""
         peak = None
     before = peak() if peak else 0
     t0 = time.perf_counter()
+    c0 = time.process_time()
     archives.extract_email_to_structure(data, convert_member=Rec())
     seconds = time.perf_counter() - t0
-    print(json.dumps({{"seconds": seconds, "rss_kb": (peak() - before) if peak else None}}))
+    cpu = time.process_time() - c0
+    print(json.dumps({{"seconds": seconds, "cpu": cpu, "rss_kb": (peak() - before) if peak else None}}))
 """)
 
 
 def measure(build: str, **constants):
+    return _run(build, constants)[:2]
+
+
+def measure_cpu(build: str, **constants):
+    """CPU seconds of the extraction in the child (``process_time``): a loaded box stretches wall time, not CPU time."""
+    return _run(build, constants)[2]
+
+
+def _run(build, constants):
     """``build`` is Python source that assigns ``data`` (bytes); ``constants`` are made available to it as globals.
     Returns ``(seconds, rss_growth_mb or None)``; the RSS figure is Linux-only (``ru_maxrss`` is KiB there)."""
     assign = "\n".join(f"{k} = {v!r}" for k, v in constants.items()) or "pass"
@@ -40,4 +51,4 @@ def measure(build: str, **constants):
     assert done.returncode == 0, done.stderr[-2000:]
     out = json.loads(done.stdout.strip().splitlines()[-1])
     rss = out["rss_kb"]
-    return out["seconds"], (rss / 1024 if rss is not None and sys.platform.startswith("linux") else None)
+    return out["seconds"], (rss / 1024 if rss is not None and sys.platform.startswith("linux") else None), out["cpu"]

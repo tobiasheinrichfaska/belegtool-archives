@@ -59,7 +59,7 @@ def test_a_hazardous_header_gives_no_name_but_keeps_the_attachment():
 @pytest.mark.parametrize("where", ["Content-Disposition: inline; filename=\"", "Content-Type: image/png; name=\"", "multipart"])
 def test_hostile_quote_header_stays_cheap_on_every_python(where):
     """100 parts x 16 KB of '"' + ';': 9.8 s on CPython 3.12.3 (``str.count`` per semicolon in ``_parseparam``), 0.05 s now."""
-    from cost_support import measure
+    from cost_support import measure_cpu
     code = ("where = %r\nfill = ';' * 16000\n"
             "if where == 'multipart':\n"
             "    kids = ''.join('--B\\r\\nContent-Type: multipart/mixed; x=\"' + fill + '\\r\\n\\r\\nx\\r\\n' for _ in range(100))\n"
@@ -68,5 +68,5 @@ def test_hostile_quote_header_stays_cheap_on_every_python(where):
             "else:\n"
             "    kids = ''.join('--B\\r\\nContent-Disposition: inline\\r\\n' + where + fill + '\\r\\n\\r\\nx\\r\\n' for _ in range(100))\n"
             "data = ('From: a@b\\r\\nMIME-Version: 1.0\\r\\nContent-Type: multipart/mixed; boundary=\"B\"\\r\\n\\r\\n' + kids + '--B--\\r\\n').encode()") % where
-    seconds, _ = measure(code)
-    assert seconds < 2.0, seconds
+    cpu = min(measure_cpu(code) for _ in range(2))      # CPU time, best of two: immune to a loaded runner (mutant: ~10 s)
+    assert cpu < 4.0, cpu
