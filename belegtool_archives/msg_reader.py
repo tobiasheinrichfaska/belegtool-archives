@@ -231,8 +231,14 @@ class MsgMessage:
             raise MsgError("Stream abgeschnitten")
         return data
 
+    def _body_cap(self, default: Optional[int] = None) -> Optional[int]:
+        """Cap for one body read: the caller's ``main_body(cap=...)`` if given (never above the constant)."""
+        default = MAX_BODY_BYTES if default is None else default
+        override = self._cache.get("_cap")
+        return default if override is None else min(default, override)
+
     def _stream(self, name: str, cap: Optional[int] = -1) -> Optional[bytes]:
-        return self._stream_path(self._prefix + [name], MAX_BODY_BYTES if cap == -1 else cap)
+        return self._stream_path(self._prefix + [name], self._body_cap() if cap == -1 else cap)
 
     @property
     def strings_unicode(self) -> bool:
@@ -266,7 +272,7 @@ class MsgMessage:
         too_large = empty = False
         for p in order:                               # the other type is a fallback for sloppy writers
             try:
-                raw = self._stream_path(p, cap=MAX_BODY_BYTES)
+                raw = self._stream_path(p, cap=self._body_cap())
             except MsgTooLarge:                       # remember it: the other type may still be usable
                 too_large = True
                 continue
@@ -316,9 +322,14 @@ class MsgMessage:
         if "rtf" not in self._cache:
             value = None
             try:
-                raw = self._stream("__substg1.0_10090102", cap=MAX_RTF_BYTES)
+                raw = self._stream("__substg1.0_10090102", cap=self._body_cap(MAX_RTF_BYTES))
                 if raw:
-                    value = _lzfu_decompress(raw, MAX_RTF_OUTPUT_BYTES)
+                    value = _lzfu_decompress(raw, self._body_cap(MAX_RTF_OUTPUT_BYTES))
+            except MsgTooLarge:
+                ov = self._cache.get("_cap")
+                if ov is not None and ov < MAX_RTF_OUTPUT_BYTES:  # the caller's budget binds, not a broken body:
+                    raise                                         # report it (and do not cache "absent")
+                value = None
             except Exception:                         # bad CRC / truncated container: body just absent
                 value = None
             self._cache["rtf"] = value
@@ -379,15 +390,26 @@ class MsgMessage:
             self._cache["html"] = html
         return self._cache["html"]
 
-    def main_body(self) -> Optional[Tuple[str, bytes]]:
-        """``(extension, bytes)`` of the body to import — HTML, else text, else the raw RTF — or ``None``."""
-        if self.html_body:
-            return ".html", self.html_body
-        if self.text_body:
-            return ".txt", self.text_body.encode("utf-8")
-        if self.rtf_body:
-            return ".rtf", self.rtf_body
-        return None
+    def rtf_size(self) -> int:
+        """Size of the RTF that was decompressed so far (0 if none) — work the caller may charge."""
+        return len(self._cache.get("rtf") or b"")
+
+    def main_body(self, cap: Optional[int] = None) -> Optional[Tuple[str, bytes]]:
+        """``(extension, bytes)`` of the body to import — HTML, else text, else the raw RTF — or ``None``.
+
+        ``cap`` (bytes) bounds every body read/decompression of this call (never above the module constants);
+        exceeding it raises :class:`MsgTooLarge` before the stream is loaded."""
+        self._cache["_cap"] = cap
+        try:
+            if self.html_body:
+                return ".html", self.html_body
+            if self.text_body:
+                return ".txt", self.text_body.encode("utf-8")
+            if self.rtf_body:
+                return ".rtf", self.rtf_body
+            return None
+        finally:
+            self._cache.pop("_cap", None)
 
     def attachments(self) -> Iterator[MsgAttachment]:
         """Attachments in directory order, created lazily (a hostile file with thousands of them costs only

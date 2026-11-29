@@ -255,7 +255,8 @@ def test_byte_budget_marks_an_oversized_body(monkeypatch):
     monkeypatch.setattr(archives, "_ARCHIVE_MAX_UNCOMPRESSED_BYTES", 100)
     monkeypatch.setattr(archives, "_ARCHIVE_MAX_INPUT_BYTES_FACTOR", 10**6)  # these tests exercise the decoded-byte budget, not the input cap
     shape, _ = extract(msg("R", None, html=b"<p>" + b"z" * 500 + b"</p>"))
-    assert shape == [("R.html – nicht importierbar (zu groß)", [])]
+    # R8b: the body read itself is capped by the budget (MsgTooLarge before loading), so the stub has no body extension
+    assert shape == [("R – nicht importierbar (zu groß)", [])]
 
 
 # --- broken input -------------------------------------------------------------------------------------------------------------

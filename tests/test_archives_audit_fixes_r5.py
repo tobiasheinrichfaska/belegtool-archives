@@ -241,7 +241,7 @@ def test_e3_msg_children_dedup_names(monkeypatch):
         subject = "S"
         date = None
 
-        def main_body(self):
+        def main_body(self, cap=None):
             return None
 
         def attachments(self):

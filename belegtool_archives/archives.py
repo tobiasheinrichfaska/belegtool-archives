@@ -302,6 +302,62 @@ def _is_nestable(name: str) -> bool:
     return os.path.splitext(name or "")[1].lower() in _NESTABLE_EXTS
 
 
+# Content type -> file extension for mail parts (nameless parts, CID/inline images, no-dot names).
+_CTYPE_EXT = {
+    "application/pdf": ".pdf", "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/pjpeg": ".jpg",
+    "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp", "image/bmp": ".bmp",
+    "image/tiff": ".tif",
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/zip": ".zip", "application/x-zip-compressed": ".zip", "application/x-zip": ".zip",
+    "application/gzip": ".tgz", "application/x-gzip": ".tgz",
+    "application/x-tar": ".tar",
+    "message/rfc822": ".eml",
+    "application/vnd.ms-outlook": ".msg",
+    "text/plain": ".txt", "text/html": ".html",
+    "text/calendar": ".ics", "text/x-vcard": ".vcf", "text/vcard": ".vcf",
+}
+# Extensions the dispatcher knows (containers + importable documents): a file name with one of these
+# keeps its name; any other extension ('Belege.2024') may be replaced by the content type's.
+_KNOWN_EXTS = _NESTABLE_EXTS | set(_CTYPE_EXT.values()) | {
+    ".jpeg", ".tiff", ".htm", ".rtf", ".xls", ".xlsx", ".odt", ".ods", ".csv", ".ics", ".vcf", ".gz"}
+
+
+def _mapped_ext(ctype: str) -> str:
+    """Extension for a content type, '' when neither the table nor ``mimetypes`` knows it."""
+    ctype = (ctype or "").lower()
+    return _CTYPE_EXT.get(ctype) or (mimetypes.guess_extension(ctype) if ctype else None) or ""
+
+
+def _ext_for_ctype(ctype: str) -> str:
+    """File extension for a MIME content type; '.bin' (never '.png') when nothing is known."""
+    return _mapped_ext(ctype) or ".bin"
+
+
+def _name_for_ctype(fname: str, ctype: str) -> str:
+    """Make an attachment name dispatchable: no dot at all -> append the content type's extension;
+    an extension the dispatcher does not know ('Belege.2024') -> append it when the content type
+    maps to a known/nestable type. Names with a known extension are never renamed."""
+    ext = os.path.splitext(fname)[1].lower()
+    if "." not in fname:
+        return fname + _ext_for_ctype(ctype)
+    if ext not in _KNOWN_EXTS:
+        mapped = _mapped_ext(ctype)
+        if mapped in _KNOWN_EXTS:
+            return fname + mapped
+    return fname
+
+
+class _InvalidPdf(ValueError):
+    pass
+
+
+def _check_pdf(data: io.BytesIO) -> io.BytesIO:
+    if not data.getvalue().strip().startswith(b"%PDF"):
+        raise _InvalidPdf("PDF-Inhalt ungültig")
+    return data
+
+
 class _ContainerNode(dict):
     """Folder node that stands for a nested container member ('x.zip'); a plain dict for every
     consumer, but never a merge target for a same-named path folder ('x.zip/a.pdf')."""
@@ -355,9 +411,7 @@ def _member_result(content: bytes, name: str, depth: int, budget: "_Budget",
     if _is_nestable(name):
         return _extract_nested_refunding(content, name, depth, budget, folder_depth, charged)
     try:
-        data = _convert(budget, content, name)
-        if not data.getvalue().strip().startswith(b"%PDF"):
-            raise ValueError("PDF-Inhalt ungültig")
+        data = _check_pdf(_convert(budget, content, name))
         return {"name": name, "content": data}
     except Exception as e:
         # Show the WHY (workspace rule: errors reach the user with their reason) —
@@ -829,7 +883,9 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 content = content.encode("utf-8")
             elif not isinstance(content, bytes):
                 content = str(content).encode("utf-8")
-            return {"name": filename, "content": _convert(budget, content, filename)}
+            return {"name": filename, "content": _check_pdf(_convert(budget, content, filename))}
+        except _InvalidPdf as e:
+            return _not_importable(filename, reason=str(e))
         except Exception:
             return _not_importable(filename)
 
@@ -839,7 +895,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         if _is_nestable(name):
             return _extract_nested_refunding(content, name, depth, budget, folder_depth, charged)
         try:
-            return {"name": name, "content": _convert(budget, content, name)}
+            return {"name": name, "content": _check_pdf(_convert(budget, content, name))}
         except Exception as e:
             logger.warning("Anhang '%s' nicht importierbar: %s", name, e)
             return _not_importable(name, reason=str(e))
@@ -850,13 +906,20 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         base_name = _build_base_name(message.subject, message.date)
         uniq = _make_uniq()
 
+        def _counted_stub(name: str, reason: str = "") -> None:
+            # Stubs count as members like on the EML path (a node that exists is a member).
+            if budget.can_take_member():
+                budget.take_member()
+            out.append(_not_importable(name, reason=reason))
+
         try:
-            body = message.main_body()
+            body = message.main_body(cap=budget.read_room)
         except msg_reader.MsgTooLarge:
             body = None
-            out.append(_not_importable(base_name, reason="zu groß"))
+            _counted_stub(base_name, "zu groß")
         if body:
             ext, body_bytes = body
+            budget.take_work(len(body_bytes) + (getattr(message, "rtf_size", lambda: 0)() if ext != ".rtf" else 0))
             file_name = uniq(_safe_leaf_name(f"{base_name}{ext}", "Mail"))
             if not budget.can_take_member():  # member cap first (parity with zip/tar)
                 out.append(_not_importable(file_name, reason="Limit überschritten"))
@@ -868,7 +931,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 else:
                     out.append(_not_importable(file_name, reason="zu groß"))
         elif not out:
-            out.append(_not_importable(base_name))
+            _counted_stub(base_name)
 
         # Anhänge
         for att in message.attachments():
@@ -924,6 +987,11 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
 
     # .eml
     if not is_cfb:
+        # Cheap pre-scan BEFORE the MIME tree is built: every part costs a boundary line
+        # ('--...'); 100k parts are 0.5 MB of input but ~45 s of parsing.
+        max_boundaries = 20 * budget.max_members
+        if data.count(b"\n--") + data.startswith(b"--") > max_boundaries:
+            raise ValueError(f"E-Mail enthält zu viele Teile (> {max_boundaries})")
         try:
             msg = BytesParser(policy=policy.default).parsebytes(data)
             if not msg.keys():  # no header at all: not a mail (and not CFB) → garbage
@@ -972,7 +1040,9 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             # (an oversized body alone can be a DoS). Check the member cap FIRST —
             # like zip/tar/attachments — so nested mails can't overshoot it.
             body_bytes = body_content.encode("utf-8") if isinstance(body_content, str) else (body_content or b"")
-            if not budget.can_take_member():
+            if body_part is None:
+                pass  # no body part: no phantom body node (attachments follow below)
+            elif not budget.can_take_member():
                 result.append(_not_importable(file_name, reason="Limit überschritten"))
             else:
                 budget.take_member()
@@ -981,17 +1051,6 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     result.append(_convert_mail_body(body_content, file_name))
                 else:
                     result.append(_not_importable(file_name, reason="zu groß"))
-
-            _ctype_ext = {
-                "application/pdf": ".pdf", "image/jpeg": ".jpg",
-                "image/png": ".png", "image/tiff": ".tif",
-                "application/msword": ".doc",
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
-                "application/zip": ".zip",
-                "message/rfc822": ".eml",
-                "text/plain": ".txt", "text/html": ".html",
-                "text/calendar": ".ics", "text/x-vcard": ".vcf", "text/vcard": ".vcf",
-            }
 
             alt_ids = set()  # text leaves of a multipart/alternative: other renderings of the body
 
@@ -1007,13 +1066,20 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 else:
                     yield p
 
-            _uniq = _make_uniq({file_name})
+            _uniq = _make_uniq({file_name} if body_part is not None else ())
 
-            def _add_leaf(content, fname: str) -> None:
+            def _decoded(part):
+                """(payload bytes, stub reason when there are none): undecodable parts degrade to a stub."""
+                try:
+                    return part.get_payload(decode=True), "leer"
+                except Exception:
+                    return None, "nicht lesbar"
+
+            def _add_leaf(content, fname: str, empty_reason: str = "leer") -> None:
                 fname = _uniq(fname)
                 budget.take_member()
                 if not content:  # zero-byte / undecodable: stub instead of vanishing
-                    result.append(_not_importable(fname, reason="leer"))
+                    result.append(_not_importable(fname, reason=empty_reason))
                 # Refuse before converting: an oversized part must not push the
                 # running total past the cap (mirrors the zip/tar early-abort).
                 elif not budget.fits(len(content)):
@@ -1054,29 +1120,37 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                         fname += ".eml"
                     _add_leaf(content, fname)
                 elif "attachment" in disp or (fname and not (maintype == "image" and "inline" in disp)):
-                    if not fname or "." not in fname:
-                        fname = (fname or "Anhang") + _ctype_ext.get(ctype, "")
-                    _add_leaf(part.get_payload(decode=True), fname)
+                    content, why = _decoded(part)
+                    _add_leaf(content, _name_for_ctype(fname, ctype) if fname
+                              else "Anhang" + _ext_for_ctype(ctype), why)
                 elif maintype == "image":
                     cid = (part.get("Content-ID") or "").strip("<>")
-                    fname = fname or _safe_leaf_name(
-                        f"Bild_{cid}.png" if cid else "Bild_inline.png"
-                        if "inline" in disp else "Bild" + (_ctype_ext.get(ctype) or ".png"), "Bild")
-                    _add_leaf(part.get_payload(decode=True), fname)
-                elif maintype != "multipart" and not (
-                        maintype == "text"
-                        and (id(part) in alt_ids
-                             or (ctype in ("text/plain", "text/html", "text/rtf")
-                                 and ctype != content_type))):
-                    # No filename, no disposition (e.g. bare application/pdf): never drop silently.
-                    # Only nameless plain/html/rtf leaves of another type than the body (or any text leaf of
-                    # a multipart/alternative) are renderings of it; calendar/vcard etc. get a stub.
-                    ext = _ctype_ext.get(ctype) or (mimetypes.guess_extension(ctype) or "")
+                    if fname:
+                        fname = _name_for_ctype(fname, ctype)
+                    else:
+                        base = f"Bild_{cid}" if cid else ("Bild_inline" if "inline" in disp else "Bild")
+                        fname = _safe_leaf_name(base + _ext_for_ctype(ctype), "Bild")
+                    content, why = _decoded(part)
+                    _add_leaf(content, fname, why)
+                elif maintype not in ("multipart", "text"):
+                    # No filename, no disposition (e.g. bare application/pdf): an attachment named
+                    # after its content type; stubbed only when empty / undecodable.
+                    content, why = _decoded(part)
+                    _add_leaf(content, "Anhang" + _ext_for_ctype(ctype), why)
+                elif maintype == "text" and not (
+                        id(part) in alt_ids
+                        or (ctype in ("text/plain", "text/html", "text/rtf") and ctype != content_type)):
+                    # Nameless text leaf (calendar/vcard ...): only plain/html/rtf of another type than the
+                    # body (or any text leaf of a multipart/alternative) are renderings of it; the rest
+                    # gets a stub.
                     budget.take_member()
                     result.append(_not_importable(
-                        _uniq("Anhang" + ext), reason="kein Dateiname"))
+                        _uniq("Anhang" + _ext_for_ctype(ctype)), reason="kein Dateiname"))
         except _NotAMail as e:
             raise ValueError("Ungültige MSG-Datei") from e
+        except RecursionError:
+            logger.warning("[extract_email_to_structure] MIME-Struktur zu tief verschachtelt")
+            result.append(_not_importable("Unbekannte E-Mail", reason="MIME-Struktur zu tief verschachtelt"))
         except Exception:
             logger.exception("[extract_email_to_structure] Ausnahme beim Parsen der EML:")
             result.append(_not_importable("Unbekannte E-Mail"))

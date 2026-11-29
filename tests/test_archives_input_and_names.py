@@ -77,7 +77,7 @@ def _stub_msg(monkeypatch):
         subject = "S"
         date = None
 
-        def main_body(self):
+        def main_body(self, cap=None):
             return None
 
         def attachments(self):
@@ -256,7 +256,7 @@ def _fake_msg(monkeypatch, subject, atts):
         def __init__(self, subj, items):
             self.subject, self._items = subj, items
 
-        def main_body(self):
+        def main_body(self, cap=None):
             return None
 
         def attachments(self):

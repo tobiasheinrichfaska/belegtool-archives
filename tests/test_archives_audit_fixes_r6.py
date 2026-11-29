@@ -110,7 +110,7 @@ def test_w3_msg_stub_attachments_hit_member_cap(monkeypatch):
         subject = "S"
         date = None
 
-        def main_body(self):
+        def main_body(self, cap=None):
             return None
 
         def attachments(self):
@@ -130,7 +130,7 @@ def test_e1_embedded_messages_same_display_name_deduped(monkeypatch):
         subject = "I"
         date = None
 
-        def main_body(self):
+        def main_body(self, cap=None):
             return None
 
         def attachments(self):
@@ -150,7 +150,7 @@ def test_e1_embedded_messages_same_display_name_deduped(monkeypatch):
         subject = "S"
         date = None
 
-        def main_body(self):
+        def main_body(self, cap=None):
             return None
 
         def attachments(self):

@@ -201,11 +201,12 @@ def test_e3_forwarded_mail_with_only_subject_goes_to_eml_path():
         archives.extract_email_to_structure(b"\x00\x01 kein Mail")
 
 
-def test_e4_part_without_filename_gets_stub():
+def test_e4_part_without_filename_is_processed():
+    # R8b: a nameless non-text part is an attachment named after its content type (was a 'kein Dateiname' stub)
     raw = (b"From: a@b.de\r\nSubject: S\r\nMIME-Version: 1.0\r\n"
            b"Content-Type: multipart/mixed; boundary=XX\r\n\r\n"
            b"--XX\r\nContent-Type: text/plain\r\n\r\nBody\r\n"
            b"--XX\r\nContent-Type: application/pdf\r\n"
            b"Content-Transfer-Encoding: base64\r\n\r\nJVBERg==\r\n--XX--\r\n")
     names = _names(archives.extract_email_to_structure(raw))
-    assert "Anhang.pdf – nicht importierbar (kein Dateiname)" in names, names
+    assert "Anhang.pdf" in names and not any("kein Dateiname" in n for n in names), names
