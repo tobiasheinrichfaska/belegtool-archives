@@ -336,7 +336,7 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     continue
                 _insert_by_path(result, folders, _member_result(
                     content, base, _depth, budget, _folder_depth + len(folders)))
-    except zipfile.BadZipFile as e:
+    except (zipfile.BadZipFile, NotImplementedError) as e:
         raise ValueError("Ungültiges ZIP-Archiv") from e
 
     return result
