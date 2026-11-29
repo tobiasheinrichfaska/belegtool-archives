@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: Copyright (C) 2026 Tobias Heinrich
-"""Audit round 5, findings R5-1 .. R5-6 as reproductions. Each test is a strict ``xfail`` while its
-fix is not in (``OPEN``): the suite stays green, and the fix commit removes the id from ``OPEN`` -- a fixed bug whose
-marker is left behind turns red (strict).
+"""Audit round 5, findings R5-1 .. R5-6 as reproductions. Each one failed on the audited head (they
+were added as strict ``xfail`` first, the fix commits removed the markers).
 
 Mutants judged EQUIVALENT in round 5 (no test can tell them apart; reasoning checked in the code):
 N19/N35/N36 (moot or a pure shortcut after the per-part repair), N37 (subtype length cap: any non-special subtype behaves like
@@ -17,21 +16,11 @@ import pytest
 from belegtool_archives import archives
 from r5_support import eml, pdf_part, names
 
-OPEN = set()
-
-
-def xf(ident):
-    if ident in OPEN:
-        return pytest.mark.xfail(strict=True, reason="audit round 5 " + ident)
-    return lambda f: f
-
-
 def _mixed(*parts):
     return eml('multipart/mixed; boundary="B"', "--B\r\nContent-Type: text/plain\r\n\r\nx\r\n" + "".join(parts) + "--B--\r\n")
 
 
 # ---- R5-1: RFC 2231 file name beats the plain fallback when both are present -----------------------------------------------
-@xf("R5-1")
 @pytest.mark.parametrize("disp", [
     "attachment; filename*=UTF-8''%C3%9Cbersicht.pdf; filename=\"Ubersicht.pdf\"",
     "attachment; filename=\"Ubersicht.pdf\"; filename*=UTF-8''%C3%9Cbersicht.pdf",
@@ -41,14 +30,12 @@ def test_the_rfc2231_file_name_wins_over_the_ascii_fallback(disp):
     assert "Übersicht.pdf" in names(_mixed(pdf_part("B", disp=disp)))
 
 
-@xf("R5-1")
 def test_rfc2231_with_language_tag_and_latin1_beats_the_fallback():
     disp = "attachment; filename*=iso-8859-1'de'%FCbersicht.pdf; filename=\"u.pdf\""
     assert "übersicht.pdf" in names(_mixed(pdf_part("B", disp=disp)))
 
 
 # ---- R5-6: sloppy quoting of a file name (policy.default tokenised these tolerantly, compat32 hands the junk through) --------
-@xf("R5-6")
 @pytest.mark.parametrize("disp", [
     "attachment; filename='x.pdf'",
     'attachment; filename=x.pdf"',
@@ -65,14 +52,12 @@ def _same_raw(ct):
     return eml(ct, pdf_part("OUT", "outer.pdf") + f"--OUT\r\n{inner}--OUT--\r\n")
 
 
-@xf("R5-2")
 @pytest.mark.parametrize("ct", ["multipart/mixed", "multipart/mixed;"])
 def test_the_inner_attachments_of_a_nested_multipart_with_the_same_raw_header_survive(ct):
     got = names(_same_raw(ct))
     assert {"outer.pdf", "inner.pdf"} <= set(got), got
 
 
-@xf("R5-2")
 @pytest.mark.parametrize("ct", ["multipart/mixed", "multipart/mixed;"])
 def test_sibling_multiparts_with_the_same_raw_header_are_each_repaired(ct):
     kids = "".join(f"--OUT\r\nContent-Type: {ct}\r\n\r\n" + pdf_part(f"IN{i}", f"in{i}.pdf") + f"--IN{i}--\r\n" for i in (1, 2))
@@ -84,7 +69,6 @@ def test_sibling_multiparts_with_the_same_raw_header_are_each_repaired(ct):
 UNSPLIT = '--B\r\nContent-Type: multipart/mixed\r\n\r\nthere is no boundary in here at all\r\n'
 
 
-@xf("R5-3")
 def test_an_unsplit_multipart_after_the_cap_is_reported_not_dropped(monkeypatch):
     monkeypatch.setattr(archives, "_ARCHIVE_MAX_MEMBERS", 4)         # body + 3 pdf use the whole cap
     parts = "--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n" + "".join(pdf_part("B", f"p{i}.pdf") for i in range(3)) + UNSPLIT
@@ -93,7 +77,6 @@ def test_an_unsplit_multipart_after_the_cap_is_reported_not_dropped(monkeypatch)
 
 
 # ---- R5-4: RFC 2046 allows 70 boundary characters --------------------------------------------------------------------------
-@xf("R5-4")
 @pytest.mark.parametrize("length", [68, 69, 70])
 def test_sniffer_accepts_a_boundary_up_to_the_rfc_limit(length):
     b = "b" * length
@@ -101,7 +84,6 @@ def test_sniffer_accepts_a_boundary_up_to_the_rfc_limit(length):
 
 
 # ---- R5-5: a zip with an unsupported "version needed to extract" is the documented ValueError --------------------------------
-@xf("R5-5")
 def test_a_zip_with_an_unsupported_extract_version_is_the_documented_value_error():
     b = io.BytesIO()
     with zipfile.ZipFile(b, "w") as z:
