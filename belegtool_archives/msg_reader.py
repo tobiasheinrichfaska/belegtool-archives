@@ -318,22 +318,34 @@ class MsgMessage:
 
     @property
     def rtf_body(self) -> Optional[bytes]:
-        """Decompressed RTF (PidTagRtfCompressed 0x1009, LZFu/MELA); ``None`` if absent or unreadable."""
-        if "rtf" not in self._cache:
-            value = None
+        """Decompressed RTF (PidTagRtfCompressed 0x1009, LZFu/MELA); ``None`` if absent or unreadable.
+
+        An RTF over the cap raises :class:`MsgTooLarge` — every time, but it is decoded (and fails) at most ONCE
+        per cap value: the outcome is cached, so the html/text/rtf accessors never redo the work."""
+        key = (self._body_cap(MAX_RTF_BYTES), self._body_cap(MAX_RTF_OUTPUT_BYTES))
+        outcomes = self._cache.setdefault("rtf_outcomes", {})
+        if key not in outcomes:
+            value, too_large = None, False
             try:
                 raw = self._stream("__substg1.0_10090102", cap=self._body_cap(MAX_RTF_BYTES))
                 if raw:
                     value = _lzfu_decompress(raw, self._body_cap(MAX_RTF_OUTPUT_BYTES))
             except MsgTooLarge:
-                ov = self._cache.get("_cap")
-                if ov is not None and ov < MAX_RTF_OUTPUT_BYTES:  # the caller's budget binds, not a broken body:
-                    raise                                         # report it (and do not cache "absent")
-                value = None
+                too_large = True
             except Exception:                         # bad CRC / truncated container: body just absent
                 value = None
-            self._cache["rtf"] = value
-        return self._cache["rtf"]
+            outcomes[key] = (value, too_large)
+            if not too_large:
+                self._cache["rtf"] = value
+        value, too_large = outcomes[key]
+        if too_large:
+            self._cache["rtf_overflow"] = self._body_cap(MAX_RTF_OUTPUT_BYTES)
+            raise MsgTooLarge("RTF größer als erlaubt")
+        return value
+
+    def rtf_overflow(self) -> int:
+        """Cap that an RTF decode failed against (0 if none did) — work the caller may charge, once."""
+        return self._cache.get("rtf_overflow", 0)
 
     @property
     def _message_codepage(self) -> Optional[int]:
@@ -380,12 +392,27 @@ class MsgMessage:
                 raise
             except MsgError:                          # truncated: treat as absent, fall back to text/RTF
                 html = None
+            rtf_too_large = False
             if html is None:
-                d = self._deencapsulated
+                try:
+                    d = self._deencapsulated
+                except MsgTooLarge:
+                    ov = self._cache.get("_cap")
+                    if ov is not None and ov < MAX_RTF_OUTPUT_BYTES:
+                        raise                         # the caller's budget binds: report it (text wins in main_body)
+                    d, rtf_too_large = None, True     # the module cap binds: the plain text may still do
                 if d and d[0] == "html":
                     html = d[1]
-            if not html and self.text_body:
-                escaped = _html.escape(self.text_body).replace("\r", "").replace("\n", "<br />")
+            text = None
+            if not html:
+                try:
+                    text = self.text_body
+                except MsgTooLarge:
+                    rtf_too_large = True
+            if not html and not text and rtf_too_large:
+                raise MsgTooLarge("RTF größer als erlaubt")
+            if not html and text:
+                escaped = _html.escape(text).replace("\r", "").replace("\n", "<br />")
                 html = f"<html><body>{escaped}</body></html>".encode("ascii", "xmlcharrefreplace")
             self._cache["html"] = html
         return self._cache["html"]

@@ -95,7 +95,9 @@ _ARCHIVE_MAX_DEPTH = 10
 _MAX_TOTAL_FOLDER_DEPTH = 120
 
 # Member extensions that are themselves containers — recursed into, not converted.
-_NESTABLE_EXTS = {".zip", ".tar", ".tgz", ".eml", ".msg"}
+_NESTABLE_EXTS = {".zip", ".tar", ".tgz", ".tbz2", ".tbz", ".txz", ".eml", ".msg"}
+# Multi-part tar names whose last extension ('.gz') alone is NOT a container (a bare .gz is not a tar).
+_TAR_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz")
 
 
 def _fmt_size(n: int) -> str:
@@ -299,7 +301,8 @@ def _budget_for(budget: Optional["_Budget"], convert_member: Optional[ConvertMem
 
 
 def _is_nestable(name: str) -> bool:
-    return os.path.splitext(name or "")[1].lower() in _NESTABLE_EXTS
+    low = (name or "").lower()
+    return os.path.splitext(low)[1] in _NESTABLE_EXTS or low.endswith(_TAR_SUFFIXES)
 
 
 # Nameless mail parts of these types carry no document (signature / delivery report): skipped silently.
@@ -390,7 +393,7 @@ def _extract_nested(content: bytes, name: str, depth: int, budget: "_Budget",
         if ext == ".zip":
             children = extract_zip_to_structure(content, _depth=depth + 1, _budget=budget,
                                                 _folder_depth=folder_depth + 1)
-        elif ext in (".tar", ".tgz"):
+        elif ext in (".tar", ".tgz", ".tbz2", ".tbz", ".txz") or name.lower().endswith(_TAR_SUFFIXES):
             children = extract_tar_to_structure(content, _depth=depth + 1, _budget=budget,
                                                 _folder_depth=folder_depth + 1)
         else:  # .eml / .msg
@@ -581,7 +584,7 @@ def _declared_zip_entries(data: bytes) -> Optional[int]:
     return total
 
 
-def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
+def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
                              _depth: int = 0, _budget: Optional["_Budget"] = None,
                              _folder_depth: int = 0,
                              convert_member: Optional[ConvertMember] = None) -> List[Dict[str, Any]]:
@@ -597,8 +600,20 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             f"ZIP-Archiv enthält zu viele Einträge ({declared} > {10 * budget.max_members})."
         )
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as zf:
-            members = [info for info in zf.infolist() if not info.filename.endswith("/")
+        # Only these two calls are guarded broadly (our own ValueErrors further down must pass through).
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(data))
+            try:
+                infos = zf.infolist()
+            except BaseException:
+                zf.close()
+                raise
+        except (zipfile.BadZipFile, NotImplementedError, RecursionError):
+            raise
+        except (UnicodeError, struct.error, OverflowError, EOFError, ValueError) as e:
+            raise ValueError("Ungültiges ZIP-Archiv") from e
+        with zf:
+            members = [info for info in infos if not info.filename.endswith("/")
                        and not _is_os_metadata(info.filename)]
 
             # Per-container cheap pre-checks against ZIP-Bomben (declared sizes).
@@ -819,7 +834,7 @@ def _inflate_tar_stream(data: bytes, budget: "_Budget"):
     return bytes(out), True
 
 
-def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
+def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
                              _depth: int = 0, _budget: Optional["_Budget"] = None,
                              _folder_depth: int = 0,
                              convert_member: Optional[ConvertMember] = None) -> List[Dict[str, Any]]:
@@ -929,10 +944,51 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
     return result
 
 
-def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
+_EML_MAX_SEMICOLONS_PER_LINE = 1000
+_EML_MAX_CONTINUATION_RUN = 5000
+_EML_MAX_LINES_SHORT = 200_000
+_EML_MIN_AVG_LINE = 16
+# Bytes to delete so that each physical line keeps ONLY its ';' characters (plus the line breaks).
+_KEEP_FOR_SEMICOLONS = b";\r\n"
+_DELETE_FOR_SEMICOLONS = bytes(b for b in range(256) if b not in _KEEP_FOR_SEMICOLONS)
+# Start of a line that does NOT continue the previous one (the \n of '\r\n' counts, its '\r' does not).
+_RE_PLAIN_LINE_START = re.compile(rb"(?:\r(?!\n)|\n)(?![ \t])")
+
+
+def _continuation_run_exceeds(data: bytes, limit: int) -> bool:
+    """True when more than ``limit`` consecutive lines start with space/tab. Cheap total count first (normal
+    mails have few such lines); then one pass over the NON-continuation line starts, counting in C between them."""
+    count = data.count
+    if count(b"\n ") + count(b"\n\t") + count(b"\r ") + count(b"\r\t") <= limit:
+        return False
+    prev = 0
+    for m in _RE_PLAIN_LINE_START.finditer(data):
+        pos = m.start()
+        if count(b"\n ", prev, pos) + count(b"\n\t", prev, pos) + count(b"\r ", prev, pos) + count(b"\r\t", prev, pos) > limit:
+            return True
+        prev = pos
+    end = len(data)
+    return count(b"\n ", prev, end) + count(b"\n\t", prev, end) + count(b"\r ", prev, end) + count(b"\r\t", prev, end) > limit
+
+
+def _scan_eml_bytes(data: bytes) -> None:
+    """O(n) raw-bytes pre-scan before the stdlib header parser (quadratic on huge parameter lists, folded
+    values and whitespace-only lines). Raises ValueError; normal mails (long base64 bodies, long To: lists) pass."""
+    lines = data.count(b"\n") + data.count(b"\r") - data.count(b"\r\n") + 1
+    if lines > _EML_MAX_LINES_SHORT and len(data) < _EML_MIN_AVG_LINE * lines:
+        raise ValueError(f"E-Mail enthält zu viele sehr kurze Zeilen (> {_EML_MAX_LINES_SHORT})")
+    if data.count(b";") > _EML_MAX_SEMICOLONS_PER_LINE:
+        # Per line only its ';' survive, so a line with too many of them is one long run of ';'.
+        if b";" * (_EML_MAX_SEMICOLONS_PER_LINE + 1) in data.translate(None, _DELETE_FOR_SEMICOLONS):
+            raise ValueError(f"E-Mail enthält eine Zeile mit zu vielen Parametern (> {_EML_MAX_SEMICOLONS_PER_LINE})")
+    if _continuation_run_exceeds(data, _EML_MAX_CONTINUATION_RUN):
+        raise ValueError(f"E-Mail enthält zu viele Fortsetzungszeilen (> {_EML_MAX_CONTINUATION_RUN})")
+
+
+def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], *,
                                _depth: int = 0, _budget: Optional["_Budget"] = None,
                                _folder_depth: int = 0,
-                             convert_member: Optional[ConvertMember] = None) -> List[Dict[str, Any]]:
+                               convert_member: Optional[ConvertMember] = None) -> List[Dict[str, Any]]:
     budget = _budget_for(_budget, convert_member)
 
     def _build_base_name(subject: Optional[str], date) -> str:
@@ -989,6 +1045,10 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
             _counted_stub(base_name, _WORK_MSG if work_bound else "zu groß")
         if body:
             ext, body_bytes = body
+            # An RTF that failed to decode (too large) on the way to this body was still decoded up to the cap: charge once.
+            overflow = getattr(message, "rtf_overflow", lambda: 0)()
+            if overflow:
+                budget.take_work(min(overflow, max(0, budget.work_remaining)))
             budget.take_work(len(body_bytes) + (getattr(message, "rtf_size", lambda: 0)() if ext != ".rtf" else 0))
             file_name = uniq(_safe_leaf_name(f"{base_name}{ext}", "Mail"))
             if not budget.can_take_member():  # member cap first (parity with zip/tar)
@@ -1063,6 +1123,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
         # The parser splits lines on '\n', '\r' and '\r\n': count '\n--' and '\r--' ('\r\n--' has no '\r--').
         if data.count(b"\n--") + data.count(b"\r--") + data.startswith(b"--") > max_boundaries:
             raise ValueError(f"E-Mail enthält zu viele Teile (> {max_boundaries})")
+        _scan_eml_bytes(data)
         try:
             msg = BytesParser(policy=policy.default).parsebytes(data)
             if not msg.keys():  # no header at all: not a mail (and not CFB) → garbage
