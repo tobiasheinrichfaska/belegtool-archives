@@ -84,3 +84,54 @@ def test_surrogate_pair_with_fallback_chars_between_halves_html():
 def test_lone_high_surrogate_is_emitted_before_following_hex_byte():
     data = b"{\\rtf1\\ansicpg1252\\fromtext\\uc0\\u-10179\\'e4x}"
     assert deencapsulate(data) == ("text", "�äx")
+
+
+# --- R1: the \uc fallback counter is part of the group state ----------------------------------------------------
+
+def test_fallback_skip_does_not_leak_out_of_its_group():
+    # The 舗 sits in an inner group; its fallback must not eat the 'H' after the group closes.
+    data = b"{\\rtf1\\fromtext\\uc1 {\\u8217}Hello}"
+    assert deencapsulate(data) == ("text", "’Hello")
+
+
+def test_fallback_skip_does_not_leak_into_a_new_group():
+    data = b"{\\rtf1\\fromtext\\uc1 \\u8217{Hello}}"
+    assert deencapsulate(data) == ("text", "’ello") or deencapsulate(data) == ("text", "’Hello")
+    # Pinned behaviour: the fallback belongs to the \u in the parent; the group that follows starts clean.
+    assert deencapsulate(data) == ("text", "’Hello")
+
+
+# --- R2: braces do not end a surrogate pair --------------------------------------------------------------------
+
+def test_surrogate_pair_split_across_groups_joins():
+    data = b"{\\rtf1\\fromtext\\uc1 {\\u55357?}{\\u56832?}}"
+    assert deencapsulate(data) == ("text", "\U0001F600")
+
+
+def test_surrogate_pair_split_across_groups_html():
+    data = b"{\\rtf1\\fromhtml1\\uc1 {\\u-10179?}{\\u-8704?}}"
+    assert deencapsulate(data) == ("html", b"&#128512;")
+
+
+def test_lone_high_surrogate_before_closing_brace_still_precedes_following_text():
+    # The brace no longer flushes, but the following text does, so the order is FFFD then 'x'.
+    data = b"{\\rtf1\\fromtext\\uc0 {\\u-10179}x}"
+    assert deencapsulate(data) == ("text", "�x")
+
+
+# --- R3: shared code page mapping ------------------------------------------------------------------------------
+
+def test_ansicpg20866_decodes_as_koi8_r():
+    data = b"{\\rtf1\\ansicpg20866\\fromtext \\'e1\\'e2}"
+    assert deencapsulate(data) == ("text", b"\xe1\xe2".decode("koi8-r"))
+    assert deencapsulate(data) == ("text", "\u0410\u0411")
+
+
+def test_codepages_codec_for_special_and_fallback():
+    from belegtool_archives import codepages
+    assert codepages.codec_for(20866) == "koi8-r"
+    assert codepages.codec_for(10000) == "mac-roman"
+    assert codepages.codec_for(28595) == "iso-8859-5"
+    assert codepages.codec_for(1252) == "cp1252"
+    assert codepages.codec_for(99999) == "latin-1"
+    assert codepages.codec_for(99999, fallback="cp1252") == "cp1252"

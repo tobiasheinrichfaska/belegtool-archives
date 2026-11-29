@@ -13,9 +13,10 @@ It is a *simplified* reading of the spec (htmltag groups + text outside ``\\html
 nested-object handling. Hostile input is bounded: group nesting is capped, tokenizing is a single linear regex
 pass and output size never exceeds the input size.
 """
-import codecs
 import re
 from typing import Optional, Tuple, Union
+
+from . import codepages
 
 _MAX_DEPTH = 500
 
@@ -35,22 +36,19 @@ _CTRL_SYMBOLS = {b"\\": b"\\", b"{": b"{", b"}": b"}", b"~": b"\xa0", b"_": b"-"
 
 
 def _codec(cp: int) -> str:
-    name = "cp%d" % cp
-    try:
-        codecs.lookup(name)
-        return name
-    except LookupError:
-        return "cp1252"
+    return codepages.codec_for(cp, fallback="cp1252")
 
 
 class _State:
-    __slots__ = ("htmlrtf", "skip", "tag", "star", "uc")
+    # fb: pending \uc fallback characters to skip after a \uN. Part of the group state: a group starts with 0
+    # and the parent's value comes back when the group closes, so a fallback never leaks across a brace.
+    __slots__ = ("htmlrtf", "skip", "tag", "star", "uc", "fb")
 
-    def __init__(self, htmlrtf=False, skip=False, tag=False, star=False, uc=1):
-        self.htmlrtf, self.skip, self.tag, self.star, self.uc = htmlrtf, skip, tag, star, uc
+    def __init__(self, htmlrtf=False, skip=False, tag=False, star=False, uc=1, fb=0):
+        self.htmlrtf, self.skip, self.tag, self.star, self.uc, self.fb = htmlrtf, skip, tag, star, uc, fb
 
     def copy(self):
-        return _State(self.htmlrtf, self.skip, self.tag, False, self.uc)
+        return _State(self.htmlrtf, self.skip, self.tag, False, self.uc, 0)
 
 
 def _kind(rtf: bytes) -> Tuple[Optional[str], int]:
@@ -83,7 +81,6 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
     out = bytearray() if html else []
     stack = []
     st = _State()
-    skip_after_u = 0
     pending = bytearray()          # consecutive \'hh bytes, decoded together (multibyte codepages)
     hi = None                      # pending UTF-16 high surrogate from \uN
 
@@ -114,9 +111,10 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
         kind_ = "word" if m.group("word") is not None else m.lastgroup   # lastgroup would say "param"
         if kind_ != "hex":
             flush_bytes()
-            # A \uc fallback token (text consumed by skip_after_u) belongs to the pending \u: keep the high surrogate.
-            fallback_text = kind_ == "text" and skip_after_u > 0
-            if not (kind_ == "word" and m.group("word") == b"u") and not fallback_text:
+            # Braces do not end a surrogate pair (\u55357?{}\u56832? is one code point), and a \uc fallback token
+            # belongs to the pending \u: keep the high surrogate for both.
+            fallback_text = kind_ == "text" and st.fb > 0
+            if not (kind_ == "word" and m.group("word") == b"u") and not fallback_text and kind_ not in ("open", "close"):
                 flush_hi()
         if kind_ == "open":
             if len(stack) >= _MAX_DEPTH:
@@ -158,15 +156,15 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
                             emit_cp(0xFFFD)
                     else:
                         emit_cp(code)
-                skip_after_u = st.uc
+                st.fb = st.uc
             elif not html and not st.skip:
                 if word in (b"par", b"line"):
                     out.append("\r\n")
                 elif word == b"tab":
                     out.append("\t")
         elif kind_ == "hex":
-            if skip_after_u:
-                skip_after_u -= 1
+            if st.fb:
+                st.fb -= 1
             elif not st.skip and (not html or st.tag or not st.htmlrtf):
                 flush_hi()          # a pending high surrogate precedes the bytes that follow it
                 pending.append(int(m.group("hex"), 16))
@@ -178,9 +176,9 @@ def deencapsulate(rtf: bytes) -> Optional[Tuple[str, Union[bytes, str]]]:
                 emit_bytes(_CTRL_SYMBOLS.get(sym, b""))
         elif kind_ == "text":
             text = m.group("text").replace(b"\r", b"").replace(b"\n", b"")
-            if skip_after_u:
-                take = min(skip_after_u, len(text))
-                skip_after_u -= take
+            if st.fb:
+                take = min(st.fb, len(text))
+                st.fb -= take
                 text = text[take:]
             if text:
                 flush_hi()          # real text after a \u: the lone high surrogate comes first

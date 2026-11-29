@@ -395,7 +395,11 @@ def _inflate_one_stream(dec, buf: bytes, room: int):
         space = room + 1 - len(out)
         if space <= 0:
             return bytes(out), False  # over the cap — the caller raises
-        chunk = dec.decompress(data, min(space, 1 << 20))
+        try:
+            chunk = dec.decompress(data, min(space, 1 << 20))
+        except Exception as e:
+            e.partial = bytes(out)  # so the caller can charge what was already inflated
+            raise
         out += chunk
         if dec.eof:
             return bytes(out), False
@@ -433,6 +437,8 @@ def _inflate_tar_stream(data: bytes, budget: "_Budget"):
         except _ArchiveTooLarge:
             raise
         except Exception as e:
+            # Charge the work already done before failing (else N corrupt .tgz inflate for free).
+            budget.take_bytes(min(len(out) + len(getattr(e, "partial", b"")), limit))
             raise ValueError("Ungültiges TAR-Archiv") from e
         out += part
         if len(out) > limit:
@@ -441,6 +447,7 @@ def _inflate_tar_stream(data: bytes, budget: "_Budget"):
                 f"TAR-Archiv überschreitet beim Entpacken das Limit von "
                 f"{_fmt_size(budget.max_bytes)}.")
         if truncated:
+            budget.take_bytes(len(out))
             raise ValueError("Ungültiges TAR-Archiv (unvollständig komprimiert)")
         buf = dec.unused_data
         if not buf or _tar_decompressor_factory(buf[:10]) is None:
@@ -614,11 +621,13 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     out.append(_not_importable(fname, reason=att.reason))
                 elif att.size:
                     budget.take_member()
-                    if budget.would_exceed(att.size):
+                    nestable = _is_nestable(fname)
+                    if not nestable and budget.would_exceed(att.size):
                         out.append(_not_importable(fname, reason="zu groß"))
                     else:
                         data_att = att.read(cap=budget.bytes_remaining)
-                        budget.take_bytes(len(data_att))
+                        if not nestable:  # a container's own extract charges its parts
+                            budget.take_bytes(len(data_att))
                         out.append(_member_for_attachment(data_att, fname, depth, folder_depth))
                 else:
                     out.append(_not_importable(fname))
@@ -723,11 +732,15 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                 "text/plain": ".txt", "text/html": ".html",
             }
 
+            alt_ids = set()  # text leaves of a multipart/alternative: other renderings of the body
+
             def _leaves(p):
                 # Like walk(), but a message/rfc822 part is ONE leaf: its inner parts
                 # must not be flattened into the top level.
                 if p.get_content_maintype() == "multipart":
                     for sub in p.iter_parts():
+                        if p.get_content_subtype() == "alternative":
+                            alt_ids.add(id(sub))
                         yield from _leaves(sub)
                 else:
                     yield p
@@ -779,10 +792,10 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO],
                     _add_leaf(part.get_payload(decode=True), fname)
                 elif maintype == "image":
                     cid = (part.get("Content-ID") or "").strip("<>")
-                    if "inline" in disp or cid:
-                        fname = fname or f"Bild_{cid or 'inline'}.png"
-                        _add_leaf(part.get_payload(decode=True), fname)
-                elif maintype != "text" and maintype != "multipart":
+                    fname = fname or (f"Bild_{cid}.png" if cid else "Bild_inline.png"
+                                      if "inline" in disp else "Bild" + (_ctype_ext.get(ctype) or ".png"))
+                    _add_leaf(part.get_payload(decode=True), fname)
+                elif maintype != "multipart" and not (maintype == "text" and id(part) in alt_ids):
                     # No filename, no disposition (e.g. bare application/pdf): never drop silently.
                     ext = _ctype_ext.get(ctype) or (mimetypes.guess_extension(ctype) or "")
                     budget.take_member()

@@ -13,7 +13,6 @@ on file-controlled data without a bound (olefile detects FAT/directory cycles it
 from the directory and checked BEFORE a stream is loaded, and compressed RTF is bounded by its input size.
 """
 import datetime as _dt
-import codecs
 import html as _html
 import io
 import struct
@@ -29,7 +28,7 @@ except ImportError:  # pragma: no cover - exercised by test_msg_optional
     compressed_rtf = None
     AVAILABLE = False
 
-from . import rtf_deencap
+from . import codepages, rtf_deencap
 
 #: Largest single stream the reader loads without being told otherwise (bodies; the importer passes the
 #: remaining byte budget for attachments).
@@ -120,19 +119,7 @@ def _lzfu_decompress(data: bytes, cap: int) -> bytes:
 
 def _codec_for(codepage: int) -> str:
     """Python codec name of a Windows code page id (fallback: latin-1, decoding never raises)."""
-    special = {65001: "utf-8", 1200: "utf-16-le", 20127: "ascii", 20866: "koi8-r", 21866: "koi8-u",
-               10000: "mac-roman", 51932: "euc-jp", 54936: "gb18030", 936: "gbk", 950: "big5"}
-    if codepage in special:
-        name = special[codepage]
-    elif 28591 <= codepage <= 28599 or 28603 <= codepage <= 28605:
-        name = "iso-8859-%d" % (codepage - 28590)
-    else:
-        name = "cp%d" % codepage
-    try:
-        codecs.lookup(name)
-        return name
-    except LookupError:
-        return "latin-1"
+    return codepages.codec_for(codepage)
 
 
 def _parse_props(stream: Optional[bytes], header: int) -> dict:
