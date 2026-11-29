@@ -251,16 +251,20 @@ class MsgMessage:
         base = (self._prefix if path is None else path) + ["__substg1.0_" + tag]
         uni, ansi = (base[:-1] + [base[-1] + "001F"]), (base[:-1] + [base[-1] + "001E"])
         order = (uni, ansi) if self.strings_unicode else (ansi, uni)
+        too_large = False
         for p in order:                               # the other type is a fallback for sloppy writers
             try:
                 raw = self._stream_path(p, cap=MAX_BODY_BYTES)
-            except MsgTooLarge:
-                raise
+            except MsgTooLarge:                       # remember it: the other type may still be usable
+                too_large = True
+                continue
             except MsgError:                          # truncated stream: never decode a partial string
                 raw = None
             if raw is not None:
                 enc = "utf-16-le" if p is uni else self._encoding
                 return raw.decode(enc, "replace")
+        if too_large:                                 # nothing usable and at least one candidate was oversized
+            raise MsgTooLarge("Stream größer als erlaubt")
         return None
 
     def _meta_string(self, tag: str, path: Optional[List[str]] = None) -> Optional[str]:

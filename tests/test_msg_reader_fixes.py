@@ -189,3 +189,38 @@ def test_html_body_above_the_cap_still_raises_too_large(monkeypatch):
     message = msg_reader.open_msg(cfb(message_tree("R", "Text", html=b"x" * 2000)))
     with pytest.raises(msg_reader.MsgTooLarge):
         message.html_body
+
+
+# --- M1: an oversized Unicode string must not hide a usable ANSI variant of the same property ------------------------
+
+def test_oversized_unicode_subject_falls_back_to_the_small_ansi_subject(monkeypatch):
+    monkeypatch.setattr(msg_reader, "MAX_BODY_BYTES", 1000)
+    tree = message_tree("S", "Text")
+    tree["__substg1.0_0037001F"] = ("X" * 600).encode("utf-16-le")    # 1200 bytes > cap
+    tree["__substg1.0_0037001E"] = "Kurz".encode("cp1252")            # small ANSI variant
+    message = msg_reader.open_msg(cfb(tree))
+    assert message.subject == "Kurz"
+    assert message.text_body == "Text"
+
+
+def test_oversized_unicode_body_falls_back_to_the_small_ansi_body(monkeypatch):
+    monkeypatch.setattr(msg_reader, "MAX_BODY_BYTES", 1000)
+    tree = message_tree("S", None)
+    tree["__substg1.0_1000001F"] = ("Y" * 600).encode("utf-16-le")    # oversized UTF-16 body
+    tree["__substg1.0_1000001E"] = "Ansi-Text".encode("cp1252")       # small ANSI body
+    data = cfb(tree)
+    assert msg_reader.open_msg(data).text_body == "Ansi-Text"
+    shape, handed = run(data)
+    assert shape == [("S.html", False)] and b"Ansi-Text" in handed[0][1]
+
+
+def test_only_oversized_variants_still_raise_for_the_body_and_give_none_for_the_subject(monkeypatch):
+    monkeypatch.setattr(msg_reader, "MAX_BODY_BYTES", 1000)
+    tree = message_tree("S", None)
+    tree["__substg1.0_0037001F"] = ("X" * 600).encode("utf-16-le")
+    tree["__substg1.0_0037001E"] = ("X" * 2000).encode("cp1252")     # oversized ANSI too
+    tree["__substg1.0_1000001F"] = ("Y" * 600).encode("utf-16-le")
+    message = msg_reader.open_msg(cfb(tree))
+    assert message.subject is None
+    with pytest.raises(msg_reader.MsgTooLarge):
+        message.text_body
