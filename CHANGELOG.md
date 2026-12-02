@@ -1,0 +1,52 @@
+# Changelog
+
+Format: newest first. Behaviour changes that a host can notice are marked **(host-visible)**.
+
+## 0.2.0 - 2026-12-02
+
+Result of the 2026-11-29 audit rounds (12 hardening rounds, then a final audit loop of 4 passes) on top of 0.1.0. The public API is
+unchanged and compatible: `extract_zip_to_structure`, `extract_tar_to_structure`, `extract_email_to_structure`; `convert_member` is still
+the second positional parameter (everything after it is keyword-only and private).
+
+### Resource limits (security)
+
+- One shared budget over all nesting levels: decoded bytes (500 MB), materialized members (500), nesting depth (10), total folder depth
+  (120), and now also a never-refunded **work** counter (4x the byte cap), a **parse-cost** budget (calibrated model of the stdlib header
+  parser, per import and per mail), an import-wide **line** budget and a **depth x lines** guard for deeply nested multiparts.
+  Invariants and the charging table are in the docstring of `belegtool_archives/budget.py`.
+- Top-level **input cap** (2x the decoded cap) before any parsing; any bytes-like input is measured in bytes. Non-regular paths (FIFO,
+  directories) are refused.
+- Nested containers are charged while they are extracted and refunded only when they open as real containers; compressed tar streams are
+  charged once with a per-member credit (sparse members cannot expand uncharged); converter output is charged after conversion.
+- ZIP: members refused without reading (unsupported method, encrypted, absurd compression ratio) no longer fail the archive; the declared
+  entry count (incl. zip64) is checked before the central directory is built; parser errors become `ValueError`.
+- TAR/TGZ: bounded multi-stream handling (<= 1000 streams, per-stream decompressor by magic, xz stream padding accepted, mixed gz/bz2/xz),
+  `RecursionError` from chained long-name headers handled, data after the end of the archive is reported (**host-visible**).
+- EML: guarded `HeaderRegistry` charges every structured-header fetch against a calibrated cost model; part-count and line-count caps before
+  parsing; delivery-status blank-line rule per part; boundary recovery for broken multiparts; RTF decode charged to the work budget and
+  refused when too complex.
+- MSG: property streams and records bounded; LZFu output bounded; body candidates (HTML/text/RTF) degrade independently.
+
+### Behaviour (host-visible)
+
+- **Names:** every leaf name is a single sanitized name (no path separators, control/bidi characters; <= 150 characters; reserved Windows
+  names prefixed). Mail body names are unchanged (`:` and `/` still become `-`). Attachment names containing `:`, `/` or `\` use `_`.
+  Duplicates inside one folder get ` (2)`, ` (3)` (case-insensitive, Unicode-normalised).
+- Skipped silently: `__MACOSX/`, `._*`, `.DS_Store`, directory entries, non-regular tar entries (links become a `Verknüpfung` stub),
+  nameless signature/delivery-report mail parts.
+- New or changed stubs: `Weitere Daten nach Archivende`, `Verknüpfung`, `Kalendereintrag`, `Kontakt (vCard)`, `MIME-Struktur nicht
+  lesbar`, `RTF zu komplex`, `Converter-Ausgabe ungültig`, shorter German ZIP error reasons.
+- Nameless mail parts are imported as `Anhang.<ext>` (extension from the content type, `.bin` otherwise) instead of being dropped;
+  `.msg` attachments use the MIME tag; `.tar.gz`/`.tar.bz2`/`.tar.xz` members are recursed; ANSI `.msg` strings default to Windows-1252.
+- A body part without any header is no longer lost (it was imported as an empty body since 0.1.0).
+- Ratio guard (from PR #1): a ZIP member declared > 100 MiB and > 200x its compressed size is degraded on its own.
+
+### Packaging and tooling
+
+- Split `archives.py`: `budget.py` (budget class + charging rules), `names.py` (naming helpers), `codepages.py`; typed (`mypy` clean).
+- sdist contains the tests; tests that need `olefile`/`compressed-rtf` skip without the `msg` extra; CI runs Python 3.10-3.13, Windows,
+  a no-extras job and `mypy`.
+
+## 0.1.0
+
+Initial extraction from DigitalerUnterlagenOrdner (`packages/belegtool-archives`).

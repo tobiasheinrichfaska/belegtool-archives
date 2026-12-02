@@ -370,17 +370,10 @@ Behaviour shared with extract-msg is pinned in `tests/test_msg_parity.py`; the d
 
 ## Versioning/Changelog
 
-The version is `0.1.0` (`pyproject.toml`, `belegtool_archives/__init__.py`). It is not bumped for the changes below, and the repository has
-no separate changelog file yet. These changes alter results compared with imports made by the 0.1.0-era code:
-
-- **Name sanitizing:** EML/MSG leaf names and ZIP/TAR folder and leaf names are sanitized as described under [Naming](#naming). Mail body
-  names are unchanged compared with 0.1.0 (`:` and `/` still become `-`). Attachment names change where they contained `:`, `/` or `\`
-  (now `_`), and duplicates get ` (2)` suffixes. Hosts that match imported items by name must account for this.
-- **EML header limits (audit pass 2):** the parameter and total limits are enforced by a per-mail header factory where the parser parses (see
-  *Guarded header factory*), no longer by a pre-scan of guessed header blocks; a `multipart/*` with a wrong boundary is now recovered instead
-  of imported as raw text; an RTF-only `.msg` whose RTF is too complex becomes the stub `RTF zu komplex`; xz stream padding is accepted.
-- **Code page:** ANSI `.msg` strings are decoded as Windows-1252. The extract-msg path used ISO-8859-15, which maps bytes 0x80-0x9F to
-  control characters instead of quotes or the euro sign.
+The version is `0.2.0` (`pyproject.toml`, `belegtool_archives/__init__.py`); see [CHANGELOG.md](CHANGELOG.md) for everything that
+changed compared with 0.1.0, including the host-visible behaviour changes (names, stub labels, limits). A host that pins a tag must
+re-run its own tests when moving from `v0.1.0` to `v0.2.0`; the host suite of DigitalerUnterlagenOrdner was run against the 0.2.0 line
+without new failures (24 known Windows-only failures on Linux, identical to 0.1.0).
 
 ## License
 
