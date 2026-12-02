@@ -64,7 +64,7 @@ mit HTTP 403 abgelehnt (Sitzungsrichtlinie: nur Branches). Vom Rechner des Eigen
 
 ```bash
 cd belegtool-archives && git pull
-python3 -m pytest -q && python3 -m mypy belegtool_archives          # Erwartung: 898 passed, 0 mypy-Fehler
+python3 -m pytest -q && python3 -m mypy belegtool_archives          # Erwartung: 904 passed, 0 mypy-Fehler
 python3 tools/audit/attacks.py --pkg . --strict                      # Angriffe (siehe tools/audit/README.md)
 gh api repos/tobiasheinrichfaska/belegtool-archives/commits/$(git rev-parse HEAD)/check-runs --jq '.check_runs[]|[.name,.conclusion]|@tsv'
 ```
