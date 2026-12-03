@@ -71,8 +71,8 @@ def test_e2_duplicate_nameless_parts_get_unique_names():
            b"--B--\r\n")
     names = [n.split(" –")[0] for n in _names(archives.extract_email_to_structure(raw))]
     assert len(names) == len(set(names)), names
-    assert "Bild.png" in names and "Bild (2).png" in names
-    assert "Anhang.pdf" in names and "Anhang (2).pdf" in names
+    assert "namenloser Anhang 2026-11-29 07-15-42.png" in names and "namenloser Anhang 2026-11-29 07-15-42 (2).png" in names
+    assert "namenloser Anhang 2026-11-29 07-15-42.pdf" in names and "namenloser Anhang 2026-11-29 07-15-42 (2).pdf" in names
 
 
 def test_e2_real_duplicate_filenames_and_unique_names_untouched():

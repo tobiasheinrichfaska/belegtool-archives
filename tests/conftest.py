@@ -62,3 +62,10 @@ def _host_converter(monkeypatch, request):
     if request.module.__name__ == "test_convert_injection":
         return
     monkeypatch.setattr(archives, "_default_convert_member", fake_host_convert)
+
+
+@pytest.fixture(autouse=True)
+def _frozen_system_time(monkeypatch):
+    """Mails without a usable date name nameless attachments after the system time: freeze it so the names are exact."""
+    import datetime
+    monkeypatch.setattr(archives, "_system_now", lambda: datetime.datetime(2026, 11, 29, 7, 15, 42))

@@ -270,7 +270,7 @@ def _mixed(part: bytes) -> bytes:
 def test_e4_nameless_calendar_vcard_not_dropped(ctype, ext, why):
     raw = _mixed(b"Content-Type: " + ctype.encode() + b"\r\n\r\nBEGIN:X")
     names = _names(archives.extract_email_to_structure(raw))
-    assert any(n.startswith("Anhang" + ext) and why in n for n in names), names
+    assert any(n.startswith("namenloser Anhang 2026-11-29 07-15-42" + ext) and why in n for n in names), names
 
 
 def test_e4_plain_next_to_html_still_dropped():

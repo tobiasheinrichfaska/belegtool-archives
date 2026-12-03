@@ -114,9 +114,8 @@ def test_eml_inline_image_with_content_id():
     msg.add_related(_png_bytes(), maintype="image", subtype="png", cid="logo1")
 
     struct = archives.extract_email_to_structure(msg.as_bytes())
-    # the inline image is extracted as its own leaf, named from the Content-ID
-    assert any("logo1" in e.get("name", "") or e.get("name", "").startswith("Bild_")
-               for e in struct)
+    # the inline image is extracted as its own leaf; nameless, so named after the mail time
+    assert any(e.get("name", "").startswith("namenloser Anhang ") for e in struct)
 
 
 # --------------------------------------------------------------------- MSG path

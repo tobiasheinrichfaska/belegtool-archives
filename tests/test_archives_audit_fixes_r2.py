@@ -210,4 +210,4 @@ def test_e4_part_without_filename_is_processed():
            b"--XX\r\nContent-Type: application/pdf\r\n"
            b"Content-Transfer-Encoding: base64\r\n\r\nJVBERg==\r\n--XX--\r\n")
     names = _names(archives.extract_email_to_structure(raw))
-    assert "Anhang.pdf" in names and not any("kein Dateiname" in n for n in names), names
+    assert "namenloser Anhang 2026-11-29 07-15-42.pdf" in names and not any("kein Dateiname" in n for n in names), names

@@ -235,7 +235,8 @@ def test_eml_content_id_name_sanitized():
     m.get_payload()[-1]["Content-ID"] = "<a/..\\b:c@x>"
     out = archives.extract_email_to_structure(m.as_bytes())
     nm = out[-1]["name"]
-    assert nm.startswith("Bild_a_.._b_c@x") and "/" not in nm and "\\" not in nm and ":" not in nm
+    # a hostile Content-ID can no longer reach the name at all
+    assert nm.startswith("namenloser Anhang ") and "a_" not in nm and "/" not in nm and "\\" not in nm and ":" not in nm
 
 
 def _fake_msg(monkeypatch, subject, atts):

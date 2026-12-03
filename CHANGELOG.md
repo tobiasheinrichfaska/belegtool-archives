@@ -2,6 +2,12 @@
 
 Format: newest first. Behaviour changes that a host can notice are marked **(host-visible)**.
 
+## Unreleased
+
+- **(host-visible)** Nameless mail attachments (EML and MSG, incl. former `Anhang.<ext>`, `Bild_<cid>.<ext>`, `Bild.<ext>` and the stubs for
+  nameless calendar/vCard/text parts) are named `namenloser Anhang <Zeit>.<ext>`; `<Zeit>` = `Date` header of the mail, else the system time at
+  import, format `YYYY-MM-DD HH-MM-SS`. Same-second siblings get ` (2)`, ... from the sibling registry. Real names are unchanged.
+
 ## 0.2.0 - 2026-12-02
 
 Result of the 2026-11-29 audit rounds (12 hardening rounds, then a final audit loop of 4 passes) on top of 0.1.0. The public API is

@@ -20,6 +20,7 @@ compound the caps:
 - compressed tar streams per tar (``_MAX_TAR_STREAMS``) and EML pre-scan limits (``_EML_*``).
 """
 
+import datetime as _datetime
 import io
 import logging
 import mimetypes
@@ -348,6 +349,28 @@ def _mapped_ext(ctype: str) -> str:
 def _ext_for_ctype(ctype: str) -> str:
     """File extension for a MIME content type; '.bin' (never '.png') when nothing is known."""
     return _mapped_ext(ctype) or ".bin"
+
+
+def _system_now() -> "_datetime.datetime":
+    return _datetime.datetime.now()
+
+
+def _mail_stamp(date: Any) -> str:
+    """'YYYY-MM-DD HH-MM-SS' for names of nameless attachments: the mail's own date (datetime or a parsed ``Date``
+    header, wall-clock fields as written, no zone conversion), else the system time at import. No colon (invalid in
+    Windows file names)."""
+    try:
+        d = date if hasattr(date, "strftime") else getattr(date, "datetime", None)
+    except Exception:  # a header the registry cannot parse
+        d = None
+    if not hasattr(d, "year"):
+        d = _system_now()
+    return f"{d.year:04d}-{d.month:02d}-{d.day:02d} {d.hour:02d}-{d.minute:02d}-{d.second:02d}"
+
+
+def _nameless_name(stamp: str, ctype: str) -> str:
+    """Name of an attachment that carries none; the registry (``uniq``) adds ' (2)' for same-second siblings."""
+    return f"namenloser Anhang {stamp}{_ext_for_ctype(ctype)}"
 
 
 def _name_for_ctype(fname: str, ctype: str) -> str:
@@ -1438,6 +1461,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
         """Body + attachments of one Outlook message (the file itself or an embedded message)."""
         out: List[Dict[str, Any]] = []
         base_name = _build_base_name(message.subject, message.date)
+        att_stamp = _mail_stamp(message.date)
         uniq = _make_uniq()
 
         def _counted_stub(name: str, reason: str = "") -> None:
@@ -1496,12 +1520,12 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                 raw_name = att.name
                 ctype = (getattr(att, "mime_type", None) or "").split(";")[0].strip().lower()
                 if att.kind == "data":
-                    # PR_ATTACH_MIME_TAG: same dispatch rules as the EML path; nameless: 'Anhang.<ext>' ('.bin' when
+                    # PR_ATTACH_MIME_TAG: same dispatch rules as the EML path; nameless: 'namenloser Anhang <Zeit>.<ext>' ('.bin' when
                     # the tag is missing or unknown), never a bare 'Anhang' that no dispatcher could recognise.
                     if raw_name and ctype:
                         raw_name = _name_for_ctype(raw_name, ctype)
                     elif not raw_name:
-                        raw_name = "Anhang" + _ext_for_ctype(ctype)
+                        raw_name = _nameless_name(att_stamp, ctype)
                 if att.kind == "embedded":
                     # Only the FINAL name is claimed ('Bericht' + embedded 'Bericht' -> 'Bericht', 'Bericht.msg').
                     cand = _safe_leaf_name(raw_name, "Anhang")
@@ -1585,6 +1609,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
             logger.debug("EML-Parsing abgeschlossen")
 
             base_name = _build_base_name(msg["subject"], msg["date"])
+            att_stamp = _mail_stamp(msg["date"])
 
             # Body extrahieren
             logger.debug("Suche Mail-Body mit Priorität (html, plain, rtf)")
@@ -1733,21 +1758,20 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                 elif "attachment" in disp or (fname and not (maintype == "image" and "inline" in disp)):
                     content, why = _decoded(part)
                     _add_leaf(content, _name_for_ctype(fname, ctype) if fname
-                              else "Anhang" + _ext_for_ctype(ctype), why)
+                              else _nameless_name(att_stamp, ctype), why)
                 elif maintype == "image":
                     cid = (part.get("Content-ID") or "").strip("<>")
                     if fname:
                         fname = _name_for_ctype(fname, ctype)
                     else:
-                        base = f"Bild_{cid}" if cid else ("Bild_inline" if "inline" in disp else "Bild")
-                        fname = _safe_leaf_name(base + _ext_for_ctype(ctype), "Bild")
+                        fname = _nameless_name(att_stamp, ctype)
                     content, why = _decoded(part)
                     _add_leaf(content, fname, why)
                 elif maintype not in ("multipart", "text"):
                     # No filename, no disposition (e.g. bare application/pdf): an attachment named
                     # after its content type; stubbed only when empty / undecodable.
                     content, why = _decoded(part)
-                    _add_leaf(content, "Anhang" + _ext_for_ctype(ctype), why)
+                    _add_leaf(content, _nameless_name(att_stamp, ctype), why)
                 elif maintype == "multipart":
                     # nested multipart whose boundary is unusable (is_multipart() False): a stub, not silence
                     budget.take_member()
@@ -1768,7 +1792,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                                     else "Kontakt (vCard)" if ctype in ("text/vcard", "text/x-vcard")
                                     else "kein Dateiname")
                     result.append(_not_importable(
-                        _uniq("Anhang" + _ext_for_ctype(ctype)), reason=why_nameless))
+                        _uniq(_nameless_name(att_stamp, ctype)), reason=why_nameless))
             _add_recovered_text("epilogue", "Nachspann.txt")
             if mime_broken and budget.can_take_member():
                 budget.take_member()
