@@ -63,6 +63,34 @@ def test_calibration_verify_few_shapes():
     assert rep["verify"]["rows"] == 6 and "_EML_COST_BASE" in rep["constants"]
 
 
+# Old and new version run at different moments: the tools must freeze the clock, or dateless mails differ by their names.
+# Runs everywhere: a missing 'resource' module is stubbed, none of the exercised code uses it.
+_CLOCK_PROBE = r'''
+import json, pickle, sys, types
+try:
+    import resource
+except ImportError:
+    sys.modules["resource"] = types.ModuleType("resource")
+sys.path.insert(0, sys.argv[1])
+import common
+entry, tmp = sys.argv[2], sys.argv[3]
+if entry == "setup_pkg":
+    print(common.setup_pkg()._mail_stamp(None))
+else:
+    import fuzz
+    mail = b"Subject: s\r\nMIME-Version: 1.0\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.4\r\n"
+    pickle.dump([{"i": 0, "kind": "eml", "entry": "eml", "data": mail}], open(tmp + "/cases.pkl", "wb"))
+    fuzz.worker(common.REPO_ROOT, tmp + "/cases.pkl", tmp + "/out.json")
+    tree = json.load(open(tmp + "/out.json"))["res"][0]["withbud"]["tree"]
+    print(" | ".join(n.get("L", "") for n in tree))
+'''
+
+
+@pytest.mark.parametrize("entry", ["setup_pkg", "fuzz_worker"])
+def test_audit_tools_freeze_the_system_time(tmp_path, entry):
+    assert "2000-01-01 00-00-00" in run("-c", _CLOCK_PROBE, AUDIT, entry, tmp_path.as_posix())
+
+
 def test_host_suite_assets():
     ids = [x for x in (AUDIT / "host_known_failures.txt").read_text().splitlines() if x.strip()]
     assert len(ids) == 24 and all("::" in x for x in ids)

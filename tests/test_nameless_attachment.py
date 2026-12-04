@@ -6,6 +6,7 @@
 format 'YYYY-MM-DD HH-MM-SS' (no colon: not a valid Windows file name character)."""
 import base64
 import datetime as dt
+import importlib.util
 import io
 import re
 import zipfile
@@ -17,6 +18,8 @@ from msg_fixture import message_tree, msg
 
 PDF = b"%PDF-1.4\n%x\n"
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 40
+needs_msg = pytest.mark.skipif(not all(importlib.util.find_spec(m) for m in ("olefile", "compressed_rtf")),
+                               reason="optional .msg extras not installed")
 STAMP_RE = r"\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}"
 
 
@@ -121,6 +124,7 @@ def test_real_system_time_has_the_documented_format():
     assert re.fullmatch(STAMP_RE, archives._mail_stamp(now)) and ":" not in archives._mail_stamp(now)
 
 
+@needs_msg
 def test_msg_nameless_attachment_uses_the_sent_time():
     sent = dt.datetime(2026, 11, 29, 7, 15, 42, tzinfo=dt.timezone.utc)
     raw = msg("R", "x", [{"name": None, "data": PDF}], sent=sent)
@@ -128,6 +132,7 @@ def test_msg_nameless_attachment_uses_the_sent_time():
     assert "namenloser Anhang 2026-11-29 07-15-42.bin" in _names(nodes), _names(nodes)
 
 
+@needs_msg
 def test_msg_nameless_without_tag_and_without_date(monkeypatch):
     monkeypatch.setattr(archives, "_system_now", lambda: dt.datetime(2026, 1, 2, 3, 4, 5))
     nodes = archives.extract_email_to_structure(msg("R", "x", [{"name": None, "data": PDF}]))
@@ -160,18 +165,21 @@ def test_attached_mail_without_file_name_and_subject_is_nameless():
     assert nodes[1]["name"] == STEM + ".eml", _names(nodes)
 
 
-@pytest.mark.parametrize("name", ["   ", "...", "\u200b"])
+@needs_msg
+@pytest.mark.parametrize("name", ["   ", "...","\u200b"])
 def test_unusable_msg_file_name_counts_as_nameless(name):
     nodes = archives.extract_email_to_structure(msg("R", "x", [{"name": name, "data": PDF}], sent=SENT))
     assert [n["name"] for n in nodes][1:] == [STEM + ".bin"], _names(nodes)
 
 
+@needs_msg
 def test_embedded_msg_without_any_name_is_nameless():
     inner = message_tree("I", "y", header=24)
     nodes = archives.extract_email_to_structure(msg("R", "x", [{"name": None, "embedded": inner}], sent=SENT))
     assert nodes[1]["name"] == STEM + ".msg" and nodes[1]["children"], _names(nodes)
 
 
+@needs_msg
 def test_embedded_msg_with_display_name_keeps_it():
     spec = {"name": None, "display": "Bericht", "embedded": message_tree("I", "y", header=24)}
     nodes = archives.extract_email_to_structure(msg("R", "x", [spec], sent=SENT))

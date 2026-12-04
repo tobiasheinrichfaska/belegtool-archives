@@ -14,6 +14,7 @@ CONTAINS the package ``belegtool_archives/`` (a checkout root, a ``git worktree`
 """
 from __future__ import annotations
 
+import datetime
 import io
 import json
 import os
@@ -47,6 +48,15 @@ def resolve_pkg(pkg: Optional[str] = None) -> str:
     return d
 
 
+FROZEN_NOW = datetime.datetime(2000, 1, 1)
+
+
+def freeze_clock(A) -> None:
+    """Mails without a date name nameless attachments after the system time: freeze it, so that runs made at different
+    moments (old/new differentials) stay comparable. No effect on versions without that hook."""
+    A._system_now = lambda: FROZEN_NOW
+
+
 def setup_pkg(pkg: Optional[str] = None):
     """Put the chosen package first on ``sys.path``, import and return ``belegtool_archives.archives``."""
     d = resolve_pkg(pkg)
@@ -55,6 +65,7 @@ def setup_pkg(pkg: Optional[str] = None):
     import logging
     logging.disable(logging.CRITICAL)
     import belegtool_archives.archives as A
+    freeze_clock(A)
     return A
 
 
