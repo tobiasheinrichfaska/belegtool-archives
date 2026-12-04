@@ -209,7 +209,7 @@ def test_eml_attachment_names_are_single_safe_leaves(fn):
     if fn == "..\\..\\x.pdf":
         assert att[0] == "_.._x.pdf"
     if fn == "..":
-        assert att[0].startswith("Anhang")
+        assert att[0] == "namenloser Anhang 2026-11-29 07-15-42.pdf"
 
 
 def test_eml_subject_with_nul_backslash_and_long():
@@ -235,7 +235,8 @@ def test_eml_content_id_name_sanitized():
     m.get_payload()[-1]["Content-ID"] = "<a/..\\b:c@x>"
     out = archives.extract_email_to_structure(m.as_bytes())
     nm = out[-1]["name"]
-    assert nm.startswith("Bild_a_.._b_c@x") and "/" not in nm and "\\" not in nm and ":" not in nm
+    # a hostile Content-ID can no longer reach the name at all
+    assert nm == "namenloser Anhang 2026-11-29 07-15-42.png"
 
 
 def _fake_msg(monkeypatch, subject, atts):

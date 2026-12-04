@@ -103,5 +103,5 @@ def test_nameless_text_stub_reasons(ctype, ext, reason):
            b"--B\r\nContent-Type: text/plain\r\n\r\nbody\r\n--B\r\nContent-Type: "
            + ctype.encode() + b"\r\n\r\nBEGIN:X\r\n--B--\r\n")
     names = _names(archives.extract_email_to_structure(raw))
-    hit = [n for n in names if n.startswith("Anhang" + ext)]
+    hit = [n for n in names if n.startswith("namenloser Anhang 2026-11-29 07-15-42" + ext)]
     assert hit and reason in hit[0], names

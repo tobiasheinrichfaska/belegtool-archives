@@ -174,7 +174,7 @@ def test_e2_alternative_plain_calendar_gets_stub():
     raw = _alt(b"Content-Type: text/plain\r\n\r\nhello",
                b"Content-Type: text/calendar\r\n\r\nBEGIN:VCALENDAR")
     names = _names(archives.extract_email_to_structure(raw))
-    assert any(n.startswith("Anhang.ics") and "Kalendereintrag" in n for n in names), names
+    assert any(n.startswith("namenloser Anhang 2026-11-29 07-15-42.ics") and "Kalendereintrag" in n for n in names), names
 
 
 def test_e2_alternative_plain_html_calendar():
@@ -183,4 +183,4 @@ def test_e2_alternative_plain_html_calendar():
                b"Content-Type: text/calendar\r\n\r\nBEGIN:VCALENDAR")
     names = _names(archives.extract_email_to_structure(raw))
     assert sum("Kalendereintrag" in n for n in names) == 1, names
-    assert any(n.startswith("Anhang.ics") for n in names), names
+    assert any(n.startswith("namenloser Anhang 2026-11-29 07-15-42.ics") for n in names), names

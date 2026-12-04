@@ -127,8 +127,8 @@ def test_e4_nameless_image_and_text_parts_not_dropped():
     res = archives.extract_email_to_structure(raw)
     names = _names(res)
     assert len(res) == 3, names
-    assert sum(1 for n in names if n.startswith("Bild")) == 1
-    assert sum(1 for n in names if n.startswith("Anhang")) == 1
+    assert "namenloser Anhang 2026-11-29 07-15-42.jpg" in names, names
+    assert sum(1 for n in names if n.startswith("namenloser Anhang")) == 2, names
 
 
 def test_e4_alternative_body_not_turned_into_extra_entries():

@@ -244,6 +244,7 @@ def worker(root, cases_path, out_path):
     sys.path.insert(0, root)
     logging.disable(logging.CRITICAL)
     import belegtool_archives.archives as A
+    common.freeze_clock(A)
     A._ARCHIVE_MAX_UNCOMPRESSED_BYTES = 64 * 1024
     A._ARCHIVE_MAX_MEMBERS = 20
     A._ARCHIVE_MAX_DEPTH = 4

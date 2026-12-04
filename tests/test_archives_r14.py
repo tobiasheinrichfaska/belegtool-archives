@@ -292,7 +292,7 @@ def _msg_names(atts):
 @pytest.mark.needs_msg
 def test_nameless_msg_attachment_without_mime_tag_gets_bin_extension():
     names = _msg_names([{"name": None, "data": b"\x00\x01payload"}])
-    assert "Anhang.bin" in names and "Anhang" not in names
+    assert "namenloser Anhang 2026-11-29 07-15-42.bin" in names and "Anhang" not in names
 
 
 @pytest.mark.needs_msg

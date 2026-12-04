@@ -57,7 +57,7 @@ nested structure `{"name", "content"|"children"}`. The host injects the member c
 ## Commands
 
 ```bash
-python3 -m pytest -q                       # ~12 s, 904 tests (msg tests skip without the `msg` extra)
+python3 -m pytest -q                       # ~25 s, 935 tests (msg tests skip without the `msg` extra; Windows: audit tool smoke tests skip)
 python3 -X dev -W error -m pytest -q       # strict run (~150 s)
 python3 -m mypy belegtool_archives         # must stay at 0 errors
 pip install -e ".[dev]"                     # dev extra: pytest + olefile + compressed-rtf

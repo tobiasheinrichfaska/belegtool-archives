@@ -47,20 +47,20 @@ def _mixed(*parts: bytes, body=True) -> bytes:
 # ---- 1: nameless non-text parts are attachments ----
 def test_nameless_pdf_is_processed():
     nodes = archives.extract_email_to_structure(_mixed(_part(b"Content-Type: application/pdf", PDF)))
-    leaf = [n for n in nodes if n["name"] == "Anhang.pdf"]
+    leaf = [n for n in nodes if n["name"] == "namenloser Anhang 2026-11-29 07-15-42.pdf"]
     assert leaf and leaf[0]["content"].getvalue() == PDF, _names(nodes)
 
 
 def test_nameless_zip_is_recursed():
     nodes = archives.extract_email_to_structure(_mixed(_part(b"Content-Type: application/zip", _zip())))
-    z = [n for n in nodes if n["name"] == "Anhang.zip"]
+    z = [n for n in nodes if n["name"] == "namenloser Anhang 2026-11-29 07-15-42.zip"]
     assert z and [c["name"] for c in z[0]["children"]] == ["a.pdf"], _names(nodes)
 
 
 def test_nameless_empty_payload_is_stub():
     raw = _mixed(b"--B\r\nContent-Type: application/pdf\r\n\r\n")
     names = _names(archives.extract_email_to_structure(raw))
-    assert "Anhang.pdf – nicht importierbar (leer)" in names, names
+    assert "namenloser Anhang 2026-11-29 07-15-42.pdf – nicht importierbar (leer)" in names, names
 
 
 # ---- 2: extension from the content type ----
@@ -70,7 +70,9 @@ def test_cid_and_nameless_image_extension(ctype, ext):
     raw = _mixed(_part(b"Content-Type: " + ctype.encode() + b"\r\nContent-ID: <logo@x>", JPEG),
                  _part(b"Content-Type: " + ctype.encode(), JPEG))
     names = _names(archives.extract_email_to_structure(raw))
-    assert "Bild_logo@x" + ext in names and "Bild" + ext in names, names
+    # both are nameless: the cid no longer shows up in the name (owner decision 2026-11-29)
+    stem = "namenloser Anhang 2026-11-29 07-15-42"
+    assert stem + ext in names and f"{stem} (2){ext}" in names, names
 
 
 def test_ext_helper_fallbacks():
@@ -83,7 +85,7 @@ def test_ext_helper_fallbacks():
 def test_nameless_unknown_type_gets_bin():
     raw = _mixed(_part(b"Content-Type: application/x-unknown-thing", b"data"))
     names = _names(archives.extract_email_to_structure(raw))
-    assert any(n.startswith("Anhang.bin") for n in names), names
+    assert any(n.startswith("namenloser Anhang 2026-11-29 07-15-42.bin") for n in names), names
 
 
 def test_dotless_filename_uses_ctype_ext():

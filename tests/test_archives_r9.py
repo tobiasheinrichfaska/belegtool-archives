@@ -208,7 +208,7 @@ def test_technical_parts_take_no_member(monkeypatch):
     nodes = archives.extract_email_to_structure(_mixed(*parts, _part(b"application/pdf", PDF)),
                                                 convert_member=lambda c, n: io.BytesIO(c))
     names = [n["name"] for n in nodes]
-    assert "Anhang.pdf" in names and not any("Weitere" in n for n in names), names
+    assert "namenloser Anhang 2026-11-29 07-15-42.pdf" in names and not any("Weitere" in n for n in names), names
 
 
 def test_named_signature_keeps_current_behaviour():

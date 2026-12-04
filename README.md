@@ -133,12 +133,17 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
 - **Duplicates:** names that clash inside one folder get ` (2)`, ` (3)`, ... before the extension. A clashing folder or nested-container node
   (`x.zip` next to a folder `x.zip/`) gets the suffix at the end (`x.zip (2)`); the name is shortened first, so no name ever exceeds 150 characters. Comparison is case-insensitive and
   Unicode-normalized, so `Bild.png` and `BILD.png` become `Bild.png` and `BILD (2).png`.
-- **Nameless mail parts:** a nameless part with an attachment disposition is a normal LEAF named `Anhang.<ext>`, with the extension from its
-  content type (`.bin` when the type is unknown): a nameless vCard, text or PNG attachment becomes `Anhang.vcf`, `Anhang.txt` or `Anhang.png`.
-  A nameless MSG data attachment follows the same rule with its MIME tag (`PR_ATTACH_MIME_TAG`), and `Anhang.bin` without one. For parts
-  WITHOUT an attachment disposition: a nameless image becomes `Bild_<Content-ID>`, `Bild_inline` (inline image without Content-ID), or
-  `Bild<ext>`, and nameless text parts that are not a rendering of the body become stubs (`kein Dateiname`, `Kalendereintrag`,
-  `Kontakt (vCard)`, see below). A nameless attached mail is named after its subject with `.eml`. An embedded `.msg` claims only its final
+- **Nameless mail parts:** every nameless attachment (a part with an attachment disposition, a nameless image with or without
+  Content-ID, a nameless non-text part, a nameless MSG data attachment) is a normal LEAF named `namenloser Anhang <Zeit>.<ext>`.
+  `<Zeit>` is the mail's `Date` header (wall-clock fields as written, no zone conversion; MSG: the sent time in UTC), else the system time
+  at import; format `YYYY-MM-DD HH-MM-SS` (no colon), e.g. `namenloser Anhang 2026-11-29 07-15-42.pdf`. The extension comes from the
+  content type (MSG: `PR_ATTACH_MIME_TAG`; `.bin` when the type or tag is missing or unknown). Two nameless attachments of one mail share the
+  time and the extension, so the sibling registry makes them `... .pdf` and `... (2).pdf` (a real attachment that happens to carry such a
+  name takes part in the same numbering, in order of appearance). A file name of which the sanitizer leaves nothing (`...`, blanks,
+  zero-width characters) counts as no name. Nameless text parts without an attachment
+  disposition that are not a rendering of the body become stubs with the same name (`kein Dateiname`, `Kalendereintrag`,
+  `Kontakt (vCard)`, see below). A nameless attached mail is named after its subject with `.eml`, without a subject
+  `namenloser Anhang <Zeit>.eml` (likewise `.msg` for an embedded message without file and display name). An embedded `.msg` claims only its final
   name (`Bericht` as data plus an embedded `Bericht` give `Bericht` and `Bericht.msg`). An attachment name without any extension gets the content type's
   extension appended. A name whose extension the dispatcher does not know (`Belege.2024`) gets the content type's extension appended
   when that maps to a known type.
@@ -172,8 +177,8 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
   its number of braces and control words (more than 2 000 000). The raw RTF is NOT handed to the converter. The stub counts as a member.
   When a text or HTML body exists, that body is imported instead (no stub).
 - `zu tief verschachtelt`: the nesting limit or the total folder-depth limit is reached, and the container is not opened.
-- `Anhang.ics` with reason `Kalendereintrag` and `Anhang.vcf` with reason `Kontakt (vCard)`: nameless calendar or vCard parts WITHOUT an
-  attachment disposition (with one they are leaves `Anhang.ics` / `Anhang.vcf`). Other nameless text parts get the reason `kein Dateiname`.
+- `namenloser Anhang <Zeit>.ics` with reason `Kalendereintrag` and `namenloser Anhang <Zeit>.vcf` with reason `Kontakt (vCard)`: nameless calendar or vCard parts WITHOUT an
+  attachment disposition (with one they are leaves of the same name). Other nameless text parts get the reason `kein Dateiname`.
 - `zu groß`: the part does not fit the remaining byte budget, or the body is over the cap.
 - MSG attachments that carry no data get the reasons `Anhang ohne Daten`, `Verknüpfung statt Datei nicht unterstützt`,
   `Web-Verweis nicht unterstützt` or `benutzerdefinierter Anhang nicht unterstützt`.
@@ -244,7 +249,7 @@ header factory that charges each fetch and refuses a value **before** the standa
   `cid` images or a `Content-Type` with 20 parameters are far below. The worst accepted attack shapes parse for at most about 9 s (table in the
   audit notes: 0.5 to 16 KiB garbage values, all of them below the budget in model and measurement);
 - a `Subject` longer than 1024 characters is truncated to 1024 before it is parsed (the name uses at most 150), a `Content-ID` longer than 255
-  to 255 (only used for the `Bild_<cid>` name); neither ever refuses the mail (up to the 1 MiB sanity bound of unparsed fields);
+  to 255 (no longer used for a name); neither ever refuses the mail (up to the 1 MiB sanity bound of unparsed fields);
 - the library fetches exactly `content-type`, `content-disposition`, `content-transfer-encoding`, `content-id`, `subject` and `date` through the
   factory; `MIME-Version`, `Message-ID`, `Content-Language`, `Content-Location` are never fetched (a future access must be charged; a test pins the set);
 - every other field (`To:`, `Cc:`, `References:`, `X-`) only has the 1 MiB size limit above. Re-serialized messages (an embedded `message/rfc822`, a
