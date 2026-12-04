@@ -2,15 +2,7 @@
 
 Format: newest first. Behaviour changes that a host can notice are marked **(host-visible)**.
 
-## Unreleased
-
-- **(host-visible)** Nameless mail attachments (EML and MSG, incl. former `Anhang.<ext>`, `Bild_<cid>.<ext>`, `Bild.<ext>` and the stubs for
-  nameless calendar/vCard/text parts) are named `namenloser Anhang <Zeit>.<ext>`; `<Zeit>` = `Date` header of the mail, else the system time at
-  import, format `YYYY-MM-DD HH-MM-SS`. Same-second siblings get ` (2)`, ... from the sibling registry. Real names are unchanged.
-  The same applies to file names of which the sanitizer leaves nothing (formerly `Anhang.<ext>`), to attached mails without file name and
-  subject (formerly `Anhang.eml`) and to embedded messages without file and display name (formerly `Anhang.msg`).
-
-## 0.2.0 - 2026-12-02
+## 0.2.0 - 2026-12-04
 
 Result of the 2026-11-29 audit rounds (12 hardening rounds, then a final audit loop of 4 passes) on top of 0.1.0. The public API is
 unchanged and compatible: `extract_zip_to_structure`, `extract_tar_to_structure`, `extract_email_to_structure`; `convert_member` is still
@@ -37,6 +29,11 @@ the second positional parameter (everything after it is keyword-only and private
 
 ### Behaviour (host-visible)
 
+- **(host-visible)** Nameless mail attachments (EML and MSG, incl. former `Anhang.<ext>`, `Bild_<cid>.<ext>`, `Bild.<ext>` and the stubs for
+  nameless calendar/vCard/text parts) are named `namenloser Anhang <Zeit>.<ext>`; `<Zeit>` = `Date` header of the mail, else the system time at
+  import, format `YYYY-MM-DD HH-MM-SS`. Same-second siblings get ` (2)`, ... from the sibling registry. Real names are unchanged.
+  The same applies to file names of which the sanitizer leaves nothing (formerly `Anhang.<ext>`), to attached mails without file name and
+  subject (formerly `Anhang.eml`) and to embedded messages without file and display name (formerly `Anhang.msg`).
 - **Names:** every leaf name is a single sanitized name (no path separators, control/bidi characters; <= 150 characters; reserved Windows
   names prefixed). Mail body names are unchanged (`:` and `/` still become `-`). Attachment names containing `:`, `/` or `\` use `_`.
   Duplicates inside one folder get ` (2)`, ` (3)` (case-insensitive, Unicode-normalised).
