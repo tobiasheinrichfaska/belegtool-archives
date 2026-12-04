@@ -359,6 +359,7 @@ def _mail_stamp(date: Any) -> str:
     """'YYYY-MM-DD HH-MM-SS' for names of nameless attachments: the mail's own date (datetime or a parsed ``Date``
     header, wall-clock fields as written, no zone conversion), else the system time at import. No colon (invalid in
     Windows file names)."""
+    d: Any
     try:
         d = date if hasattr(date, "strftime") else getattr(date, "datetime", None)
     except Exception:  # a header the registry cannot parse
@@ -371,6 +372,11 @@ def _mail_stamp(date: Any) -> str:
 def _nameless_name(stamp: str, ctype: str) -> str:
     """Name of an attachment that carries none; the registry (``uniq``) adds ' (2)' for same-second siblings."""
     return f"namenloser Anhang {stamp}{_ext_for_ctype(ctype)}"
+
+
+def _has_name(raw: Any) -> bool:
+    """False for a missing name and for one of which the sanitizer leaves nothing ('...', blanks, zero-width)."""
+    return bool(raw) and bool(_safe_leaf_name(raw, ""))
 
 
 def _name_for_ctype(fname: str, ctype: str) -> str:
@@ -1522,15 +1528,21 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                 if att.kind == "data":
                     # PR_ATTACH_MIME_TAG: same dispatch rules as the EML path; nameless: 'namenloser Anhang <Zeit>.<ext>' ('.bin' when
                     # the tag is missing or unknown), never a bare 'Anhang' that no dispatcher could recognise.
-                    if raw_name and ctype:
-                        raw_name = _name_for_ctype(raw_name, ctype)
-                    elif not raw_name:
+                    if not _has_name(raw_name):
                         raw_name = _nameless_name(att_stamp, ctype)
+                    elif ctype:
+                        raw_name = _name_for_ctype(raw_name, ctype)
                 if att.kind == "embedded":
                     # Only the FINAL name is claimed ('Bericht' + embedded 'Bericht' -> 'Bericht', 'Bericht.msg').
                     cand = _safe_leaf_name(raw_name, "Anhang")
                     if not _is_nestable(cand):
-                        cand = _safe_leaf_name(att.display_name or cand, "Anhang") + ".msg"
+                        display = att.display_name
+                        if _has_name(display):
+                            cand = _safe_leaf_name(display, "Anhang") + ".msg"
+                        elif _has_name(raw_name):
+                            cand += ".msg"
+                        else:
+                            cand = _nameless_name(att_stamp, "application/vnd.ms-outlook")
                     fname = uniq(cand)
                     out.append(_embedded_message(att, fname, depth, folder_depth))
                     continue
@@ -1608,8 +1620,9 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
             # Kein From/Subject ins Log (PII) — nur dass das Parsing lief.
             logger.debug("EML-Parsing abgeschlossen")
 
-            base_name = _build_base_name(msg["subject"], msg["date"])
-            att_stamp = _mail_stamp(msg["date"])
+            subject, date_header = msg["subject"], msg["date"]
+            base_name = _build_base_name(subject, date_header)
+            att_stamp = _mail_stamp(date_header)
 
             # Body extrahieren
             logger.debug("Suche Mail-Body mit Priorität (html, plain, rtf)")
@@ -1737,6 +1750,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
 
                 disp = (part.get("Content-Disposition") or "").lower()
                 fname = part.get_filename()
+                # routing follows 'a file name is declared', naming follows 'something usable is left of it'
+                named = _has_name(fname)
                 if fname:
                     fname = _safe_leaf_name(fname, "Anhang")
                 maintype = part.get_content_maintype()
@@ -1749,19 +1764,20 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                         content = inner.as_bytes(policy=_VERBATIM) if inner is not None else None
                     except Exception:
                         content = None
-                    if not fname:
+                    if not named:
                         subj = str(inner["subject"] or "") if inner is not None else ""
-                        fname = _safe_leaf_name(subj, "Anhang")
+                        fname = (_safe_leaf_name(subj, "Anhang") if _has_name(subj)
+                                 else _nameless_name(att_stamp, ctype))
                     if not fname.lower().endswith(".eml"):
                         fname += ".eml"
                     _add_leaf(content, fname)
                 elif "attachment" in disp or (fname and not (maintype == "image" and "inline" in disp)):
                     content, why = _decoded(part)
-                    _add_leaf(content, _name_for_ctype(fname, ctype) if fname
+                    _add_leaf(content, _name_for_ctype(fname, ctype) if named
                               else _nameless_name(att_stamp, ctype), why)
                 elif maintype == "image":
                     cid = (part.get("Content-ID") or "").strip("<>")
-                    if fname:
+                    if named:
                         fname = _name_for_ctype(fname, ctype)
                     else:
                         fname = _nameless_name(att_stamp, ctype)

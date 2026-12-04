@@ -13,11 +13,17 @@ import zipfile
 import pytest
 
 from belegtool_archives import archives
-from msg_fixture import msg
+from msg_fixture import message_tree, msg
 
 PDF = b"%PDF-1.4\n%x\n"
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 40
 STAMP_RE = r"\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}"
+
+
+@pytest.fixture(autouse=True)
+def _other_system_time(monkeypatch):
+    """Differs from every mail date below (the conftest freeze equals it: a header test could not fail)."""
+    monkeypatch.setattr(archives, "_system_now", lambda: dt.datetime(1999, 12, 31, 23, 59, 58))
 
 
 def _walk(nodes):
@@ -133,3 +139,65 @@ def test_long_subject_does_not_break_the_name():
     raw = _mail(_part(b"Content-Type: application/pdf", PDF)).replace(b"Subject: S", b"Subject: " + long_subject)
     names = _names(archives.extract_email_to_structure(raw))
     assert "namenloser Anhang 2026-11-29 07-15-42.pdf" in names
+
+
+STEM = "namenloser Anhang 2026-11-29 07-15-42"
+SENT = dt.datetime(2026, 11, 29, 7, 15, 42, tzinfo=dt.timezone.utc)
+
+
+# a file name of which the sanitizer leaves nothing is no name
+@pytest.mark.parametrize("fn", [b'"..."', b'"."', b'"=?utf-8?b?4oCL?="'])
+@pytest.mark.parametrize("head, ext", [(b"Content-Type: application/pdf\r\nContent-Disposition: attachment", ".pdf"),
+                                       (b"Content-Type: image/png\r\nContent-Disposition: inline", ".png")])
+def test_unusable_eml_file_name_counts_as_nameless(fn, head, ext):
+    names = _names(archives.extract_email_to_structure(_mail(_part(head + b"; filename=" + fn, PDF))))
+    assert names[1:] == [STEM + ext], names
+
+
+def test_attached_mail_without_file_name_and_subject_is_nameless():
+    raw = _mail(b"--B\r\nContent-Type: message/rfc822\r\n\r\nFrom: a@b.test\r\n\r\nhi\r\n")
+    nodes = archives.extract_email_to_structure(raw)
+    assert nodes[1]["name"] == STEM + ".eml", _names(nodes)
+
+
+@pytest.mark.parametrize("name", ["   ", "...", "\u200b"])
+def test_unusable_msg_file_name_counts_as_nameless(name):
+    nodes = archives.extract_email_to_structure(msg("R", "x", [{"name": name, "data": PDF}], sent=SENT))
+    assert [n["name"] for n in nodes][1:] == [STEM + ".bin"], _names(nodes)
+
+
+def test_embedded_msg_without_any_name_is_nameless():
+    inner = message_tree("I", "y", header=24)
+    nodes = archives.extract_email_to_structure(msg("R", "x", [{"name": None, "embedded": inner}], sent=SENT))
+    assert nodes[1]["name"] == STEM + ".msg" and nodes[1]["children"], _names(nodes)
+
+
+def test_embedded_msg_with_display_name_keeps_it():
+    spec = {"name": None, "display": "Bericht", "embedded": message_tree("I", "y", header=24)}
+    nodes = archives.extract_email_to_structure(msg("R", "x", [spec], sent=SENT))
+    assert nodes[1]["name"] == "Bericht.msg", _names(nodes)
+
+
+@pytest.mark.parametrize("nameless_first", [True, False])
+def test_real_attachment_with_the_generated_name_loses_nothing(nameless_first):
+    real = _part(b'Content-Type: application/pdf\r\nContent-Disposition: attachment; filename="' + STEM.encode() + b'.pdf"',
+                 PDF + b"real")
+    anon = _part(b"Content-Type: application/pdf", PDF + b"anon")
+    nodes = archives.extract_email_to_structure(_mail(*((anon, real) if nameless_first else (real, anon))))[1:]
+    assert [n["name"] for n in nodes] == [STEM + ".pdf", STEM + " (2).pdf"]
+    expected = [b"anon", b"real"] if nameless_first else [b"real", b"anon"]
+    assert [n["content"].getvalue()[len(PDF):] for n in nodes] == expected
+
+
+def test_date_header_is_fetched_only_once(monkeypatch):
+    """Every fetch of a structured header is parsed again and charged to the import's parse budget."""
+    fetched = []
+    original = archives._GuardedHeaderRegistry.__call__
+
+    def spy(self, name, value):
+        fetched.append(name.lower())
+        return original(self, name, value)
+
+    monkeypatch.setattr(archives._GuardedHeaderRegistry, "__call__", spy)
+    archives.extract_email_to_structure(_mail(_part(b"Content-Type: application/pdf", PDF)))
+    assert fetched.count("date") == 1, fetched

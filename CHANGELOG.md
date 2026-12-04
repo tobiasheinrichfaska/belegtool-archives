@@ -7,6 +7,8 @@ Format: newest first. Behaviour changes that a host can notice are marked **(hos
 - **(host-visible)** Nameless mail attachments (EML and MSG, incl. former `Anhang.<ext>`, `Bild_<cid>.<ext>`, `Bild.<ext>` and the stubs for
   nameless calendar/vCard/text parts) are named `namenloser Anhang <Zeit>.<ext>`; `<Zeit>` = `Date` header of the mail, else the system time at
   import, format `YYYY-MM-DD HH-MM-SS`. Same-second siblings get ` (2)`, ... from the sibling registry. Real names are unchanged.
+  The same applies to file names of which the sanitizer leaves nothing (formerly `Anhang.<ext>`), to attached mails without file name and
+  subject (formerly `Anhang.eml`) and to embedded messages without file and display name (formerly `Anhang.msg`).
 
 ## 0.2.0 - 2026-12-02
 

@@ -138,9 +138,12 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
   `<Zeit>` is the mail's `Date` header (wall-clock fields as written, no zone conversion; MSG: the sent time in UTC), else the system time
   at import; format `YYYY-MM-DD HH-MM-SS` (no colon), e.g. `namenloser Anhang 2026-11-29 07-15-42.pdf`. The extension comes from the
   content type (MSG: `PR_ATTACH_MIME_TAG`; `.bin` when the type or tag is missing or unknown). Two nameless attachments of one mail share the
-  time and the extension, so the sibling registry makes them `... .pdf` and `... (2).pdf`. Nameless text parts without an attachment
+  time and the extension, so the sibling registry makes them `... .pdf` and `... (2).pdf` (a real attachment that happens to carry such a
+  name takes part in the same numbering, in order of appearance). A file name of which the sanitizer leaves nothing (`...`, blanks,
+  zero-width characters) counts as no name. Nameless text parts without an attachment
   disposition that are not a rendering of the body become stubs with the same name (`kein Dateiname`, `Kalendereintrag`,
-  `Kontakt (vCard)`, see below). A nameless attached mail is named after its subject with `.eml`. An embedded `.msg` claims only its final
+  `Kontakt (vCard)`, see below). A nameless attached mail is named after its subject with `.eml`, without a subject
+  `namenloser Anhang <Zeit>.eml` (likewise `.msg` for an embedded message without file and display name). An embedded `.msg` claims only its final
   name (`Bericht` as data plus an embedded `Bericht` give `Bericht` and `Bericht.msg`). An attachment name without any extension gets the content type's
   extension appended. A name whose extension the dispatcher does not know (`Belege.2024`) gets the content type's extension appended
   when that maps to a known type.
