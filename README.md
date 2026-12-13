@@ -118,6 +118,8 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
 
 ## Naming
 
+- **ZIP name encoding:** a name without the UTF-8 flag is read as cp437 (ZIP specification), except for an entry made on Unix/macOS
+  whose bytes are valid UTF-8 and give a printable name (those zippers omit the flag). DOS/Windows entries are never reinterpreted.
 - **ZIP/TAR member paths:** split at `/` and `\`. Each folder name and leaf name then goes through the same sanitizing:
   control and format characters are removed, `\`, `/` and `:` become `_`, leading spaces and trailing dots and spaces are removed, Windows
   device names (`CON`, `NUL`, `COM1`, ...) get a `_` prefix, and the result is at most 150 characters with its extension kept.

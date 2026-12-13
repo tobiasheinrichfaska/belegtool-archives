@@ -2,6 +2,11 @@
 
 Format: newest first. Behaviour changes that a host can notice are marked **(host-visible)**.
 
+## Unreleased
+
+- **(host-visible)** ZIP members made on Unix/macOS with UTF-8 names but without the UTF-8 flag keep their umlauts (`Beläg.pdf` no longer
+  becomes `Bel├ñg.pdf`). DOS/Windows entries and names that are not valid UTF-8 are still read as cp437.
+
 ## 0.2.0 - 2026-12-04
 
 Result of the 2026-11-29 audit rounds (12 hardening rounds, then a final audit loop of 4 passes) on top of 0.1.0. The public API is

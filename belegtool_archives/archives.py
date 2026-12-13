@@ -482,6 +482,23 @@ def _declared_zip_entries(data: bytes) -> Optional[int]:
 
 _ZIP_ENCRYPTED_REASON = "verschlüsselt (Passwort erforderlich)"
 
+_ZIP_UTF8_FLAG = 0x800
+_ZIP_UNIX_SYSTEMS = (3, 19)  # "version made by": Unix, OS X
+
+
+def _member_name(info: zipfile.ZipInfo) -> str:
+    """The member's name. macOS and Unix zippers write UTF-8 without the UTF-8 flag, which zipfile reads as cp437
+    ("Beläg" -> "Bel├ñg"). Reinterpreted only when ALL hold: flag not set, entry made on a Unix system (DOS/Windows
+    entries really are code page names), the bytes are valid UTF-8 and the result is printable."""
+    name = info.filename
+    if info.flag_bits & _ZIP_UTF8_FLAG or info.create_system not in _ZIP_UNIX_SYSTEMS or name.isascii():
+        return name
+    try:
+        decoded = name.encode("cp437").decode("utf-8")
+    except UnicodeError:
+        return name
+    return decoded if decoded.isprintable() else name
+
 
 def _member_refusal(info: zipfile.ZipInfo) -> Optional[str]:
     """Stub reason when a ZIP member is refused WITHOUT being read (None when it is read). The single source for the
@@ -582,7 +599,7 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
                 # not a leaf literally named "ordner/datei.pdf"; siblings merge. The
                 # per-member path cap shrinks as the TOTAL depth budget runs out.
                 folders, base = namer.name(
-                    info.filename, _MAX_TOTAL_FOLDER_DEPTH - _folder_depth)
+                    _member_name(info), _MAX_TOTAL_FOLDER_DEPTH - _folder_depth)
                 if not budget.can_take_member():
                     result.append(_not_importable("Weitere Einträge", reason="Limit überschritten"))
                     break
