@@ -159,13 +159,19 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
 - Nameless signature and delivery-report parts of a mail: `application/pgp-signature`, `application/pkcs7-signature`,
   `application/x-pkcs7-signature`, `message/delivery-status`, `message/disposition-notification` and `message/feedback-report`.
 - Mail with `multipart/mixed` (or any multipart) and a NAMELESS `text/plain` / `text/html` part whose type differs from the chosen body: it is
-  treated as another rendering of the body and not imported separately (audit finding B4, deliberate). Such a part with a file name or an
-  attachment disposition is an attachment as usual.
-- ZIP directory entries, and TAR entries that are neither regular files nor links (directories, FIFOs, devices).
-- macOS metadata in ZIP and TAR, also when nested: the `__MACOSX/` tree, AppleDouble sidecars (`._*`) and `.DS_Store`. Other dotfiles lose their leading dots (`.hidden.pdf` becomes `hidden.pdf`).
+  treated as another rendering of the body and not imported separately (audit finding B4, deliberate). This holds only while no attachment
+  has come before it; a later one becomes a stub (`kein Dateiname`). Such a part with a file name or an attachment disposition is an
+  attachment as usual.
+- ZIP directory entries without data, and TAR directories, FIFOs, devices, volume labels and incremental dump directories.
+- macOS metadata in ZIP and TAR, also when nested: the `__MACOSX/` tree, AppleDouble sidecars (`._*`) and `.DS_Store`
+  (an archive holding nothing else gets the stub `Nur Systemdateien`). Other dotfiles lose their leading dots (`.hidden.pdf` becomes `hidden.pdf`).
 
 **Stub labels** (each one is `<label> – nicht importierbar (<reason>)`):
 
+- Reason `ignoriert`: `Nur Systemdateien`, `<Weitere Daten vor dem Archiv>` (another ZIP in front of this one),
+  `<Weitere Daten nach Archivende>` (TAR).
+- Reasons `Ordnereintrag mit Daten` (ZIP), `unbekannter Eintragstyp` and `Name zu lang` (TAR, over 65 535 characters),
+  `Teil nicht lesbar` (mail part, label `Anhang`).
 - `<member name>` with reason `Verknüpfung`: a TAR symbolic or hard link. The stub counts as a member; the link target is never opened or followed.
 - `Weitere Anhänge` (MSG) and `Weitere Teile` (EML) with reason `Limit überschritten`: the member limit is reached, and the rest of the
   mail is not read. `Weitere Einträge` (ZIP/TAR) appears only when the SHARED budget runs out inside a nested container. A top-level ZIP or TAR
@@ -322,7 +328,10 @@ with a huge attached original (150 000 empty lines) is accepted. The encoded-wor
 | Length of one leaf name | 150 characters |
 | MSG: body stream read | 64 MB |
 | MSG: compressed RTF read / decoded RTF | 32 MB / 32 MB |
-| MSG: properties of a message / of one attachment | 4 MB / 1 MB |
+| MSG: properties of a message / of one attachment | 256 KB / 64 KB |
+| MSG: one name-like string (subject, file or display name, content id, MIME tag) | 8 KB (longer: treated as absent) |
+| TAR: one extended header (PAX, GNU long name) / all of one import | 1 MB / 16 MB |
+| TAR: global PAX records / characters of one member name | 256 / 65 535 (longer name: stub) |
 | EML: lines in one mail / in all mail parses of an import | 12 000 000 / 16 000 000 |
 | EML: open multipart levels / levels x lines | 100 / 100 000 000 |
 | MSG: RTF specials (`{`, `}`, `\`) per body | 2 000 000 (more: the plain text body, else the raw `.rtf`, is used); each decode charges 256 work bytes per special |
@@ -377,7 +386,7 @@ Behaviour shared with extract-msg is pinned in `tests/test_msg_parity.py`; the d
 
 ## Versioning/Changelog
 
-The version is `0.2.0` (`pyproject.toml`, `belegtool_archives/__init__.py`); see [CHANGELOG.md](CHANGELOG.md) for everything that
+The version is `0.2.1` (`pyproject.toml`, `belegtool_archives/__init__.py`); see [CHANGELOG.md](CHANGELOG.md) for everything that
 changed compared with 0.1.0, including the host-visible behaviour changes (names, stub labels, limits). A host that pins a tag must
 re-run its own tests when moving from `v0.1.0` to `v0.2.0`; the host suite of DigitalerUnterlagenOrdner was run against the 0.2.0 line
 without new failures (24 known Windows-only failures on Linux, identical to 0.1.0).

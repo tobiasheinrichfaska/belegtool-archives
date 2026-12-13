@@ -301,8 +301,8 @@ def test_backslash_bare_cr_is_par_in_text_mode():
 def test_backslash_newline_in_html_mode_behaves_like_par():
     newline = deencapsulate(b"{\\rtf1\\fromhtml1 <p>A\\\nB</p>}")
     par = deencapsulate(b"{\\rtf1\\fromhtml1 <p>A\\par B</p>}")
-    assert newline == ("html", b"<p>AB</p>")
-    assert par == ("html", b"<p>AB</p>")
+    assert newline == ("html", b"<p>A\r\nB</p>")
+    assert par == ("html", b"<p>A\r\nB</p>")
 
 
 # --- R5: the message code page applies when the RTF has no \ansicpg ----------------------------------------------------

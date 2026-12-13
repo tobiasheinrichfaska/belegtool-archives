@@ -48,6 +48,11 @@ _TOKEN = re.compile(
 _SKIP_DESTINATIONS = {b"fonttbl", b"colortbl", b"stylesheet", b"info", b"pict", b"object", b"header", b"footer",
                       b"listtable", b"listoverridetable", b"rsidtbl", b"generator", b"themedata", b"datastore"}
 
+# Control words that stand for text (MS-OXRTFEX): line ends and tabs, typographic characters.
+_BREAK_WORDS = {b"par": "\r\n", b"line": "\r\n", b"tab": "\t"}
+_CHAR_WORDS = {b"lquote": 0x2018, b"rquote": 0x2019, b"ldblquote": 0x201C, b"rdblquote": 0x201D,
+               b"endash": 0x2013, b"emdash": 0x2014, b"bullet": 0x2022}
+
 _CTRL_SYMBOLS = {b"\\": b"\\", b"{": b"{", b"}": b"}", b"~": b"\xa0", b"_": b"-", b"-": b""}
 
 
@@ -137,6 +142,16 @@ def deencapsulate(rtf: bytes, default_cp: Optional[int] = None,
             brk()
             out.append(chr(cp))
 
+    def visible() -> bool:
+        return not st.skip and (not html or st.tag or not st.htmlrtf)
+
+    def emit_break(s: str):
+        if html:
+            out.extend(s.encode("ascii"))
+        else:
+            brk()
+            out.append(s)
+
     def flush_hi():
         nonlocal hi
         if hi is not None:
@@ -216,13 +231,10 @@ def deencapsulate(rtf: bytes, default_cp: Optional[int] = None,
                         flush_hi()          # a lone high surrogate before a BMP character becomes U+FFFD first
                         emit_cp(code)
                 st.fb = st.uc
-            elif not html and not st.skip:
-                if word in (b"par", b"line"):
-                    brk()
-                    out.append("\r\n")
-                elif word == b"tab":
-                    brk()
-                    out.append("\t")
+            elif word in _BREAK_WORDS and visible():
+                emit_break(_BREAK_WORDS[word])
+            elif word in _CHAR_WORDS and visible():
+                emit_cp(_CHAR_WORDS[word])
         elif kind_ == "hex":
             if st.fb:
                 st.fb -= 1
@@ -241,9 +253,8 @@ def deencapsulate(rtf: bytes, default_cp: Optional[int] = None,
                     emit_bytes(_CTRL_SYMBOLS.get(sym, b""))
         elif kind_ == "nl":
             # A backslash before a line break is \par (a bare CR, CRLF or LF all count).
-            if not html and not st.skip:
-                brk()
-                out.append("\r\n")
+            if visible():
+                emit_break("\r\n")
         elif kind_ == "text":
             text = m.group("text").replace(b"\r", b"").replace(b"\n", b"")
             if st.fb:

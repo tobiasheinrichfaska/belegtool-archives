@@ -34,10 +34,13 @@ from . import codepages, rtf_deencap
 #: Largest single stream the reader loads without being told otherwise (bodies; the importer passes the
 #: remaining byte budget for attachments).
 MAX_BODY_BYTES = 64 * 1024 * 1024
+#: Largest name-like string (subject, file and display names, content id, MIME tag): Windows names have 255 characters.
+#: Such strings are cleaned character by character and many attachments may point at the same sectors.
+MAX_NAME_BYTES = 8 * 1024
 #: Largest ``__properties_version1.0`` stream of a root or embedded message (real ones are a few KB).
-MAX_PROPS_BYTES = 4 * 1024 * 1024
+MAX_PROPS_BYTES = 256 * 1024
 #: Largest ``__properties_version1.0`` stream of one attachment storage (a larger one counts as unknown properties).
-MAX_ATTACHMENT_PROPS_BYTES = 1 << 20
+MAX_ATTACHMENT_PROPS_BYTES = 64 * 1024
 #: Most property records read from one message stream; further records are ignored.
 MAX_PROPS_RECORDS = 100_000
 #: Largest compressed RTF stream (PidTagRtfCompressed) that is read: the input side of the RTF guard.
@@ -283,14 +286,14 @@ class MsgMessage:
             return _codec_for(cp)
         return self._parent._encoding if self._parent is not None else _FALLBACK_CODEC
 
-    def _string(self, tag: str, path: Optional[List[str]] = None) -> Optional[str]:
+    def _string(self, tag: str, path: Optional[List[str]] = None, limit: Optional[int] = None) -> Optional[str]:
         base = (self._prefix if path is None else path) + ["__substg1.0_" + tag]
         uni, ansi = (base[:-1] + [base[-1] + "001F"]), (base[:-1] + [base[-1] + "001E"])
         order = (uni, ansi) if self.strings_unicode else (ansi, uni)
         too_large = empty = False
         for p in order:                               # the other type is a fallback for sloppy writers
             try:
-                raw = self._stream_path(p, cap=self._body_cap())
+                raw = self._stream_path(p, cap=self._body_cap() if limit is None else min(limit, self._body_cap()))
             except MsgTooLarge:                       # remember it: the other type may still be usable
                 too_large = True
                 continue
@@ -309,7 +312,7 @@ class MsgMessage:
         """A name-like string (subject, attachment names): ``None`` instead of :class:`MsgTooLarge`, so an
         oversized name cannot make the whole message unreadable. Bodies keep using ``_string`` and its errors."""
         try:
-            return self._string(tag, path)
+            return self._string(tag, path, limit=MAX_NAME_BYTES)
         except MsgTooLarge:
             return None
 

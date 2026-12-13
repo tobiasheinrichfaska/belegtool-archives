@@ -208,7 +208,7 @@ def test_attachment_without_any_name_or_mime_tag_is_called_anhang_bin():
 
 
 def test_attachment_with_empty_data_is_not_importable():
-    assert extract(msg("R", "x", [("leer.pdf", b"")]))[0] == [("R.html", None), ("leer.pdf – nicht importierbar", [])]
+    assert extract(msg("R", "x", [("leer.pdf", b"")]))[0] == [("R.html", None), ("leer.pdf – nicht importierbar (leer)", [])]
 
 
 def test_content_id_inline_image_stays_a_normal_attachment_and_the_html_untouched():

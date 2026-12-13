@@ -2,10 +2,34 @@
 
 Format: newest first. Behaviour changes that a host can notice are marked **(host-visible)**.
 
-## Unreleased
+## 0.2.1 - 2026-12-13
 
+Audit of 0.2.0 plus the ZIP name fix. The public API is unchanged.
+
+### Resource limits (security)
+
+- TAR: extended headers (PAX, GNU long names) are bounded before `tarfile` reads them: 1 MiB each, 16 MiB per import, 256 global
+  records. A tar beyond that is refused with its reason (**host-visible**). A member name over 65 535 characters becomes a stub
+  (`Name zu lang`).
+- MSG: name-like strings (subject, file and display names, content id, MIME tag) are read up to 8 KiB; a longer one counts as
+  absent. Property streams are capped at 256 KiB (message) and 64 KiB (attachment), formerly 4 MiB and 1 MiB.
+- ZIP: the entry count is also taken from the central directory itself, so a forged count no longer gets past the early check.
+
+### Behaviour (host-visible)
+
+- **(host-visible)** A mail part with an RFC 2231 file name the stdlib cannot decode (`utf-16''`, `idna''`, `undefined''`) is imported as
+  `namenloser Anhang`; formerly the rest of the mail (or its body) was lost. Any other unreadable part becomes a stub
+  (`Teil nicht lesbar`) and the mail goes on.
+- **(host-visible)** A nameless text part AFTER the first attachment of a `multipart/mixed` is no longer taken for a rendering of the body:
+  it gets the stub `kein Dateiname`. An attached mail sent base64 encoded is decoded.
+- **(host-visible)** Formerly silent, now a stub: ZIP data in front of the archive (concatenated ZIPs), a ZIP directory entry with data,
+  an archive holding only macOS system files, TAR entries of unknown type.
+- **(host-visible)** Stubs that had no reason have one now (mail body converter, empty or unreadable `.msg` attachment, unreadable mail).
+- **(host-visible)** RTF de-encapsulation keeps `\par`, `\line` and `\tab` in HTML bodies, and quotes, dashes and bullets
+  (`\ldblquote`, `\endash`, ...) in HTML and text.
 - **(host-visible)** ZIP members made on Unix/macOS with UTF-8 names but without the UTF-8 flag keep their umlauts (`Beläg.pdf` no longer
-  becomes `Bel├ñg.pdf`). DOS/Windows entries and names that are not valid UTF-8 are still read as cp437.
+  becomes `Bel├ñg.pdf`), also with no-break spaces, soft hyphens or joiners in them. DOS/Windows entries and names that are not valid
+  UTF-8 are still read as cp437.
 
 ## 0.2.0 - 2026-12-04
 

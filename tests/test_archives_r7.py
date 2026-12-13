@@ -115,7 +115,7 @@ def test_zip_tar_dedup_per_folder():
     t = archives.extract_tar_to_structure(_tar("a.pdf", "A.PDF", "d/a.pdf", "a.pdf"))
     top = [n["name"] for n in z if "children" not in n]
     assert top.count("a.pdf") == 1 and "A (2).PDF" in top and "a (3).pdf" in top
-    assert [n["name"] for n in z if "children" in n] == ["d"]
+    assert [n["name"] for n in z if "children" in n] == ["_ – nicht importierbar (Ordnereintrag mit Daten)", "d"]
     assert _names(t).count("a.pdf") == 2  # one top-level, one in d/
     assert "A (2).PDF" in _names(t) and "a (3).pdf" in _names(t)
 
