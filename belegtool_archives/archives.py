@@ -484,30 +484,43 @@ def _member_result(content: bytes, name: str, depth: int, budget: "_Budget",
         return _not_importable(name, reason=str(e) or "Konvertierung fehlgeschlagen")
 
 
+def _find_eocd(data: bytes) -> int:
+    """Offset of the End-Of-Central-Directory record, located exactly as ``zipfile`` does (-1: none): first a record
+    without comment at the very end (its fields may themselves contain the signature), only then the last signature in
+    the comment window."""
+    size = len(data)
+    if size >= 22 and data[-22:-18] == b"PK\x05\x06" and data[-2:] == b"\0\0":
+        return size - 22
+    i = data.rfind(b"PK\x05\x06", max(0, size - (1 << 16) + 1 - 22))
+    return i if 0 <= i <= size - 22 else -1
+
+
 def _declared_zip_entries(data: bytes) -> Optional[int]:
     """Entry count of the central directory, read BEFORE ``ZipFile`` builds one ZipInfo per entry: the larger of the
     count declared by the End-Of-Central-Directory record (zip64 aware) and the records in the directory itself.
     None when no EOCD is found."""
-    tail_start = max(0, len(data) - (1 << 16) - 22)
-    i = data.rfind(b"PK\x05\x06", tail_start)
-    if i < 0 or i + 22 > len(data):
+    i = _find_eocd(data)
+    if i < 0:
         return None
     total = struct.unpack_from("<H", data, i + 10)[0]
-    directory_size = struct.unpack_from("<I", data, i + 12)[0]
-    zip64_bytes = 0
-    # CPython's zipfile uses the zip64 record whenever a zip64 locator sits right before the EOCD,
-    # whatever the classic count says: so do we (the larger of both is the declared count).
+    classic = i - struct.unpack_from("<I", data, i + 12)[0]  # start of the directory the classic record declares
+    starts = []
+    # ``zipfile`` versions differ in where they look for the zip64 record when a locator sits right before the EOCD
+    # (at the locator's offset, or 56 bytes before the locator, else the classic record): cover every candidate, so
+    # a decoy at one place cannot shrink what another version reads.
     if i >= 20 and data[i - 20:i - 16] == b"PK\x06\x07":
-        rec = struct.unpack_from("<Q", data, i - 20 + 8)[0]  # offset of the zip64 EOCD record
-        if i >= 76 and data[i - 76:i - 72] == b"PK\x06\x06":  # where CPython looks (also behind prefixed data)
-            rec = i - 76
-        if 0 <= rec <= len(data) - 56 and data[rec:rec + 4] == b"PK\x06\x06":
-            total = max(total, struct.unpack_from("<Q", data, rec + 32)[0])
-            directory_size = struct.unpack_from("<Q", data, rec + 40)[0]
-            zip64_bytes = 76
+        adjacent = i - 76
+        for rec in (adjacent, struct.unpack_from("<Q", data, i - 12)[0]):
+            if 0 <= rec <= len(data) - 56 and data[rec:rec + 4] == b"PK\x06\x06":
+                total = max(total, struct.unpack_from("<Q", data, rec + 32)[0])
+                size = struct.unpack_from("<Q", data, rec + 40)[0]
+                starts += [rec - size, i - 76 - size]
+        if not (adjacent >= 0 and data[adjacent:adjacent + 4] == b"PK\x06\x06"):
+            starts.append(classic)
+    else:
+        starts.append(classic)
     # The count fields can be forged; CPython reads the central directory by its SIZE. Count its record signatures.
-    start = max(0, i - zip64_bytes - directory_size)
-    return max(total, data.count(b"PK\x01\x02", start, i))
+    return max(total, data.count(b"PK\x01\x02", max(0, min(starts)), i))
 
 
 _ZIP_ENCRYPTED_REASON = "verschlüsselt (Passwort erforderlich)"
@@ -965,7 +978,24 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
                         continue
                     remaining = budget.read_room + stream_credit
                     work_bound = budget.work_bound
-                    content = f.read(remaining + 1)
+                    # In chunks: for a sparse member tarfile joins one request segment by segment with ``buf +=``,
+                    # which is quadratic in segments x request size.
+                    got = 0
+                    chunks = []
+                    try:
+                        while got <= remaining:
+                            chunk = f.read(min(1 << 16, remaining + 1 - got))
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                            got += len(chunk)
+                    except Exception:
+                        # A read that fails late is not free: the work counts, and the stream credit it used is spent.
+                        stream_credit -= min(got, stream_credit)
+                        budget.take_work(min(got, max(0, budget.work_remaining)))
+                        raise
+                    content = b"".join(chunks)
+                    chunks = []
                     if len(content) > remaining:
                         # Charge what was decoded BEFORE failing (parity with the zip
                         # loop): nested retries must not redo budget-sized work free.

@@ -55,6 +55,8 @@ TAR stream, too many streams            len(out)                    1024 per ACC
                                                                     (the refused one pays
                                                                     nothing; the cost is
                                                                     clamped to work_remaining)
+TAR member, failed read                 nothing                     read so far (the stream     no
+                                                                    credit it covers is spent)
 TAR member (plain tar)                  len(content)                len(content)                container member:
                                                                                                 its own charge
 TAR member (compressed tar)             len(content) minus the      same as bytes               container member:

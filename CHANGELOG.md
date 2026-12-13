@@ -13,10 +13,14 @@ Audit of 0.2.0 plus the ZIP name fix. The public API is unchanged.
   PAX records and sparse segments kept on members: 100 000 per import. A tar beyond that is refused with its reason
   (**host-visible**); formerly a few KB of tar.gz could allocate gigabytes. A member name over 65 535 characters becomes a stub
   (`Name zu lang`).
+- TAR: member data is read in 64 KiB pieces. A sparse member with many segments kept the CPU busy for minutes (the stdlib joins one
+  large read segment by segment, quadratically). A member whose read fails now counts against the work budget.
 - TAR: broken sparse maps and numbers are reported as `Ungültiges TAR-Archiv`.
 - MSG: name-like strings (subject, file and display names, content id, MIME tag) are read up to 8 KiB; a longer one counts as
   absent. Property streams are capped at 256 KiB (message) and 64 KiB (attachment), formerly 4 MiB and 1 MiB.
 - ZIP: the entry count is also taken from the central directory itself, so a forged count no longer gets past the early check.
+  The end-of-central-directory record is located the way `zipfile` does it, and every place a zip64 record may be read from is
+  counted, so a signature inside an offset field or a decoy record cannot hide the directory from that check.
 
 ### Behaviour (host-visible)
 
