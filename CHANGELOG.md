@@ -8,9 +8,12 @@ Audit of 0.2.0 plus the ZIP name fix. The public API is unchanged.
 
 ### Resource limits (security)
 
-- TAR: extended headers (PAX, GNU long names) are bounded before `tarfile` reads them: 1 MiB each, 16 MiB per import, 256 global
-  records. A tar beyond that is refused with its reason (**host-visible**). A member name over 65 535 characters becomes a stub
+- TAR: everything `tarfile` reads in front of a member's data (PAX records, GNU long names, sparse maps in extension blocks or in the
+  data area, chains of these) is metered on the stream: 256 KiB per member, 16 MiB per import. Global PAX records: 64, 4 KiB together.
+  PAX records and sparse segments kept on members: 100 000 per import. A tar beyond that is refused with its reason
+  (**host-visible**); formerly a few KB of tar.gz could allocate gigabytes. A member name over 65 535 characters becomes a stub
   (`Name zu lang`).
+- TAR: broken sparse maps and numbers are reported as `Ungültiges TAR-Archiv`.
 - MSG: name-like strings (subject, file and display names, content id, MIME tag) are read up to 8 KiB; a longer one counts as
   absent. Property streams are capped at 256 KiB (message) and 64 KiB (attachment), formerly 4 MiB and 1 MiB.
 - ZIP: the entry count is also taken from the central directory itself, so a forged count no longer gets past the early check.
@@ -26,7 +29,8 @@ Audit of 0.2.0 plus the ZIP name fix. The public API is unchanged.
   an archive holding only macOS system files, TAR entries of unknown type.
 - **(host-visible)** Stubs that had no reason have one now (mail body converter, empty or unreadable `.msg` attachment, unreadable mail).
 - **(host-visible)** RTF de-encapsulation keeps `\par`, `\line` and `\tab` in HTML bodies, and quotes, dashes and bullets
-  (`\ldblquote`, `\endash`, ...) in HTML and text.
+  (`\ldblquote`, `\endash`, ...) in HTML and text. Such a word or symbol right after `\uN` is that character's fallback and is skipped,
+  so the character appears once.
 - **(host-visible)** ZIP members made on Unix/macOS with UTF-8 names but without the UTF-8 flag keep their umlauts (`Beläg.pdf` no longer
   becomes `Bel├ñg.pdf`), also with no-break spaces, soft hyphens or joiners in them. DOS/Windows entries and names that are not valid
   UTF-8 are still read as cp437.

@@ -42,7 +42,7 @@ from . import names as _names
 from .budget import ConvertMember, _Budget, _fmt_size  # noqa: F401  (re-exported: tests use archives._Budget)
 from .limits import (BOMB_CAP_BYTES, BOMB_CAP_ENTRIES, ZIP_RATIO_REFUSAL,
                      ZIP_SUSPECT_MEMBER_BYTES, ZIP_SUSPECT_RATIO, unsupported_zip_member)
-from .tar_guard import guarded_tarinfo
+from .tar_guard import open_guarded_tar
 
 logger = logging.getLogger("belegtool_archives")
 
@@ -162,10 +162,13 @@ _ARCHIVE_MAX_DEPTH = 10
 # per-member _MAX_PATH_DEPTH cap. Guarded by tests/test_archive_total_depth.py.
 _MAX_TOTAL_FOLDER_DEPTH = 120
 
-# TAR header budgets (see tar_guard.py). A long name needs a few KB, macOS/Linux extended attributes some KB per file.
-_TAR_MAX_EXT_HEADER_BYTES = 1 << 20          # one PAX / GNU long-name header
-_TAR_MAX_EXT_HEADER_TOTAL = 16 << 20         # all of them in one import (500 members: 32 KB each)
-_TAR_MAX_GLOBAL_RECORDS = 256                # global records are copied into EVERY member (git archive writes one)
+# TAR header budgets (see tar_guard.py). A long name needs a few KB, macOS/Linux extended attributes some KB per file
+# (Linux caps one attribute at 64 KB; base64 and a second spelling still fit).
+_TAR_MAX_EXT_HEADER_BYTES = 256 << 10        # header data of ONE member (PAX, GNU long names, sparse maps)
+_TAR_MAX_EXT_HEADER_TOTAL = 16 << 20         # all of it in one import (500 members: 32 KB each)
+_TAR_MAX_GLOBAL_RECORDS = 64                 # global records are copied into EVERY member (git archive writes one)
+_TAR_MAX_GLOBAL_CHARS = 4096                 # ... and their keys and values together
+_TAR_MAX_RECORDS_TOTAL = 100_000             # PAX records + sparse segments kept on members, one import
 _TAR_MAX_NAME = 65535                        # characters of one member name: what a ZIP name can hold at most
 _TAR_SILENT_TYPES = (b"V", b"D")             # GNU volume label / incremental dump directory: no file content
 
@@ -890,9 +893,9 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
     try:
         # PLAIN tar only: the stream above is already inflated; auto-detection
         # ("r:*") would inflate a still-compressed inner layer UNBOUNDED again.
-        tarinfo = guarded_tarinfo(budget, _TAR_MAX_EXT_HEADER_BYTES, _TAR_MAX_EXT_HEADER_TOTAL,
-                                  _TAR_MAX_GLOBAL_RECORDS)
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:", tarinfo=tarinfo) as tf:
+        with open_guarded_tar(data, budget, max_member=_TAR_MAX_EXT_HEADER_BYTES,
+                              max_total=_TAR_MAX_EXT_HEADER_TOTAL, max_global_records=_TAR_MAX_GLOBAL_RECORDS,
+                              max_global_chars=_TAR_MAX_GLOBAL_CHARS, max_records=_TAR_MAX_RECORDS_TOTAL) as tf:
             # Only regular files count toward max_members (like zip, which skips
             # directories); a separate, larger walk guard bounds non-file entries.
             file_members = []

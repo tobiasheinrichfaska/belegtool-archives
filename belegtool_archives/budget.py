@@ -18,8 +18,10 @@ Counters
              monotone): every parse of a mail charges its line count (top level, nested message/rfc822 re-parses,
              .eml in zip/tar/msg, boundary-recovery re-parses), so a chain of nested mails or a zip of many big mails
              cannot re-parse the same 12 M lines again and again (the per-mail cap ``_EML_MAX_LINES`` stays)
-``tar_header_bytes`` size of the extended TAR headers (PAX, GNU long names) of the WHOLE import, limit
-             ``archives._TAR_MAX_EXT_HEADER_TOTAL`` (never refunded; charged by ``tar_guard`` before they are read)
+``tar_header_bytes`` header data of TAR members beyond their 512-byte blocks (PAX, GNU long names, sparse maps) of
+             the WHOLE import, limit ``archives._TAR_MAX_EXT_HEADER_TOTAL`` (never refunded; counted by ``tar_guard``)
+``tar_records`` PAX records and sparse segments kept on TAR members, WHOLE import, limit
+             ``archives._TAR_MAX_RECORDS_TOTAL`` (never refunded)
 
 CHARGING RULES (as implemented in ``archives.py``)
 --------------------------------------------------
@@ -161,7 +163,8 @@ class _Budget:
         self.parse_cost = 0  # summed model cost (us) of all structured mail-header parses of the import, never refunded
         self.max_lines = max_lines  # caller passes archives._EML_MAX_LINES_TOTAL, read at call time
         self.lines = 0  # lines of all mail parses of the import, never refunded
-        self.tar_header_bytes = 0  # extended TAR headers of all tars of the import, never refunded
+        self.tar_header_bytes = 0  # TAR header data of all tars of the import, never refunded
+        self.tar_records = 0  # PAX records + sparse segments of all TAR members of the import, never refunded
 
     @property
     def bytes_remaining(self) -> int:

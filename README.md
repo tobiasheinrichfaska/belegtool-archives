@@ -330,14 +330,20 @@ with a huge attached original (150 000 empty lines) is accepted. The encoded-wor
 | MSG: compressed RTF read / decoded RTF | 32 MB / 32 MB |
 | MSG: properties of a message / of one attachment | 256 KB / 64 KB |
 | MSG: one name-like string (subject, file or display name, content id, MIME tag) | 8 KB (longer: treated as absent) |
-| TAR: one extended header (PAX, GNU long name) / all of one import | 1 MB / 16 MB |
-| TAR: global PAX records / characters of one member name | 256 / 65 535 (longer name: stub) |
+| TAR: header data of one member (PAX, GNU long names, sparse maps) / of all members of one import | 256 KB / 16 MB |
+| TAR: global PAX records / their keys and values together | 64 / 4 KB |
+| TAR: PAX records and sparse segments of all members of one import | 100 000 |
+| TAR: characters of one member name | 65 535 (longer name: stub) |
 | EML: lines in one mail / in all mail parses of an import | 12 000 000 / 16 000 000 |
 | EML: open multipart levels / levels x lines | 100 / 100 000 000 |
 | MSG: RTF specials (`{`, `}`, `\`) per body | 2 000 000 (more: the plain text body, else the raw `.rtf`, is used); each decode charges 256 work bytes per special |
 | EML: parsed header value / header cost per mail / per import | 16 KiB / 9 000 000 / 30 000 000 (model microseconds) |
 | EML: empty lines in one `message/delivery-status` part | 20 000 |
 | EML: recovery of broken multiparts: nesting levels / re-parsed bytes | 8 / 4 x the mail size |
+
+The TAR header limits count what `tarfile` reads in front of a member's data, whatever its form; a tar beyond one of them is refused as a
+whole (`TAR-Archiv: ... Kopfdaten ...`). Within them, header parsing stays below about 150 MB (measured worst case, Python 3.13: 122 MB for
+64 paths of 250 KB with 4-byte characters).
 
 Declared sizes (ZIP, TAR) are only a cheap pre-check. The bytes that actually decode are charged to the budget.
 

@@ -172,6 +172,15 @@ def deencapsulate(rtf: bytes, default_cp: Optional[int] = None,
             # Braces do not end a surrogate pair (\u55357?{}\u56832? is one code point), and a \uc fallback token
             # belongs to the pending \u: keep the high surrogate for both.
             fallback_text = kind_ == "text" and (st.fb > 0 or not m.group("text").strip(b"\r\n"))
+            # A character-producing control word or symbol counts as ONE \uc fallback character (RTF spec). State
+            # words (\htmlrtf0, \uc, ...) keep their effect.
+            fallback_ctrl = st.fb > 0 and (
+                (kind_ == "word" and (m.group("word") in _CHAR_WORDS or m.group("word") in _BREAK_WORDS))
+                or (kind_ == "sym" and m.group("sym") != b"*") or kind_ == "nl")
+            if fallback_ctrl:
+                st.fb -= 1
+                st.star = False
+                continue
             if not (kind_ == "word" and m.group("word") == b"u") and not fallback_text and kind_ not in ("open", "close"):
                 flush_hi()
         # A starred destination (\*) applies to the very next token only: any token other than a control word

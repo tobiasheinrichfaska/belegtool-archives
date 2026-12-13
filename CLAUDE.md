@@ -46,7 +46,7 @@ nested structure `{"name", "content"|"children"}`. The host injects the member c
 | `belegtool_archives/msg_reader.py` | Own Outlook `.msg` reader (olefile + compressed-rtf, optional extra `msg`), bounded LZFu, code pages |
 | `belegtool_archives/rtf_deencap.py` | RTF de-encapsulation (`\fromhtml`/`\fromtext`), specials bound, incremental decoders |
 | `belegtool_archives/codepages.py` | Windows code page id → Python codec table |
-| `belegtool_archives/tar_guard.py` | `TarInfo` subclass bounding PAX / GNU long-name headers before `tarfile` reads them |
+| `belegtool_archives/tar_guard.py` | Metered stream + `TarFile` subclass: bounds what `tarfile` reads and keeps per member header (PAX, GNU long names, sparse maps) |
 | `belegtool_archives/limits.py` | Public caps (`BOMB_CAP_*`), zip refusal predicates, ratio-guard constants |
 | `tests/` | ~900 tests; files named by audit round (`test_archives_r7 … r19`) plus feature files; `msg_fixture.py` builds .msg files |
 | `tools/audit/` | Re-runnable audit toolbox (attacks, corpus differential, fuzz, cost-model calibration, host-suite runbook) — see its README |
