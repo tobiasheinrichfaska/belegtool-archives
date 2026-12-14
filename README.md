@@ -118,6 +118,8 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
 
 ## Naming
 
+- **ZIP name encoding:** a name without the UTF-8 flag is read as cp437 (ZIP specification), except for an entry made on Unix/macOS
+  whose bytes are valid UTF-8 and give a printable name (those zippers omit the flag). DOS/Windows entries are never reinterpreted.
 - **ZIP/TAR member paths:** split at `/` and `\`. Each folder name and leaf name then goes through the same sanitizing:
   control and format characters are removed, `\`, `/` and `:` become `_`, leading spaces and trailing dots and spaces are removed, Windows
   device names (`CON`, `NUL`, `COM1`, ...) get a `_` prefix, and the result is at most 150 characters with its extension kept.
@@ -157,13 +159,19 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
 - Nameless signature and delivery-report parts of a mail: `application/pgp-signature`, `application/pkcs7-signature`,
   `application/x-pkcs7-signature`, `message/delivery-status`, `message/disposition-notification` and `message/feedback-report`.
 - Mail with `multipart/mixed` (or any multipart) and a NAMELESS `text/plain` / `text/html` part whose type differs from the chosen body: it is
-  treated as another rendering of the body and not imported separately (audit finding B4, deliberate). Such a part with a file name or an
-  attachment disposition is an attachment as usual.
-- ZIP directory entries, and TAR entries that are neither regular files nor links (directories, FIFOs, devices).
-- macOS metadata in ZIP and TAR, also when nested: the `__MACOSX/` tree, AppleDouble sidecars (`._*`) and `.DS_Store`. Other dotfiles lose their leading dots (`.hidden.pdf` becomes `hidden.pdf`).
+  treated as another rendering of the body and not imported separately (audit finding B4, deliberate). This holds only while no attachment
+  has come before it; a later one becomes a stub (`kein Dateiname`). Such a part with a file name or an attachment disposition is an
+  attachment as usual.
+- ZIP directory entries without data, and TAR directories, FIFOs, devices, volume labels and incremental dump directories.
+- macOS metadata in ZIP and TAR, also when nested: the `__MACOSX/` tree, AppleDouble sidecars (`._*`) and `.DS_Store`
+  (an archive holding nothing else gets the stub `Nur Systemdateien`). Other dotfiles lose their leading dots (`.hidden.pdf` becomes `hidden.pdf`).
 
 **Stub labels** (each one is `<label> – nicht importierbar (<reason>)`):
 
+- Reason `ignoriert`: `Nur Systemdateien`, `<Weitere Daten vor dem Archiv>` (another ZIP in front of this one),
+  `<Weitere Daten nach Archivende>` (TAR).
+- Reasons `Ordnereintrag mit Daten` (ZIP), `unbekannter Eintragstyp` and `Name zu lang` (TAR, over 65 535 characters),
+  `Teil nicht lesbar` (mail part, label `Anhang`).
 - `<member name>` with reason `Verknüpfung`: a TAR symbolic or hard link. The stub counts as a member; the link target is never opened or followed.
 - `Weitere Anhänge` (MSG) and `Weitere Teile` (EML) with reason `Limit überschritten`: the member limit is reached, and the rest of the
   mail is not read. `Weitere Einträge` (ZIP/TAR) appears only when the SHARED budget runs out inside a nested container. A top-level ZIP or TAR
@@ -200,6 +208,17 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
   then plain text turned into minimal HTML, then the raw RTF as `.rtf`. An ordinary, non-encapsulated RTF is not converted.
 - MSG: if the HTML or RTF body is too large for the remaining budget, the plain text is used instead. The same holds for an
   encapsulated RTF with more than 2 000 000 braces and control words (decoding costs about 1 microsecond each): it is not unwrapped. Every RTF decode is also charged to the work budget with 256 work bytes per special (1.9 M specials = ~486 MB of the 2000 MB cap: about 4 such messages per import); a decode the budget cannot pay is refused like the cap (`RTF zu komplex`).
+- MSG: a body imported without its formatting is reported by a stub `<mail name> (Formatierung) – nicht importierbar (<reason>)` next to
+  it: `Rechenaufwand zu hoch`, `zu groß`, `RTF zu komplex`, `RTF beschädigt`, `HTML beschädigt` or `Datenbereiche mehrfach belegt`.
+  This stub does not count as a member, so it never pushes out an attachment.
+- MSG: what can multiply a small input is charged to one cost budget per import: directory entries, the pure-Python decoding of compressed
+  RTF and checksums that fail. The budget is 32 000 000 units (about 1 microsecond each) plus 32 per byte of the top-level input; RTF
+  decoding may use 3/4 of it, so about 48 MB of decoded RTF plus 48 bytes per input byte. Distinct mails stay well below that (measured
+  with generated mails only). The exception is a solid-compressed tar (`.tar.xz` etc.) of many near-identical mails, which shrinks like
+  a bomb: beyond the 48 MB their formatting is skipped, with the stub. Plain reads are not charged (streams may not share sectors, so
+  they are linear in the input). Past the budget an RTF is skipped (stub as above; `Rechenaufwand zu hoch` alone for a mail with no other body).
+  Remaining worst case: a crafted input is stopped only by what its own size justifies; from about 40 MB of input on, the work budget
+  (2000 MB of decoded RTF, about 10 minutes of CPU) is the bound. A host that needs a hard time limit has to set one itself.
 
 **EML limits:** the first three are checked on the raw bytes before the MIME tree is built, the guarded header factory below while it is built. A mail that exceeds one of them fails as a whole: a
 top-level `.eml` raises `ValueError`, and a nested one becomes a stub carrying that message.
@@ -320,13 +339,25 @@ with a huge attached original (150 000 empty lines) is accepted. The encoded-wor
 | Length of one leaf name | 150 characters |
 | MSG: body stream read | 64 MB |
 | MSG: compressed RTF read / decoded RTF | 32 MB / 32 MB |
-| MSG: properties of a message / of one attachment | 4 MB / 1 MB |
+| MSG: directory entries (storages and streams) of one file | 100 000 (more: refused, `zu viele Einträge im Verzeichnis`) |
+| MSG: stream bytes read from one file | twice its size + 64 KB (more: `Datenbereiche mehrfach belegt`) |
+| MSG: processing cost of one import (model microseconds) | 32 000 000 + 32 per input byte (more: `Rechenaufwand zu hoch`); RTF decoding gets 3/4 |
+| MSG: properties of a message / of one attachment | 256 KB / 64 KB |
+| MSG: one name-like string (subject, file or display name, content id, MIME tag) | 8192 characters (longer: cut in the middle, start and extension stay) |
+| TAR: header data of one member (PAX, GNU long names, sparse maps) / of all members of one import | 256 KB / 16 MB |
+| TAR: global PAX records / their keys and values together | 64 / 4 KB |
+| TAR: PAX records and sparse segments of all members of one import | 100 000 |
+| TAR: characters of one member name | 65 535 (longer name: stub) |
 | EML: lines in one mail / in all mail parses of an import | 12 000 000 / 16 000 000 |
 | EML: open multipart levels / levels x lines | 100 / 100 000 000 |
 | MSG: RTF specials (`{`, `}`, `\`) per body | 2 000 000 (more: the plain text body, else the raw `.rtf`, is used); each decode charges 256 work bytes per special |
 | EML: parsed header value / header cost per mail / per import | 16 KiB / 9 000 000 / 30 000 000 (model microseconds) |
 | EML: empty lines in one `message/delivery-status` part | 20 000 |
 | EML: recovery of broken multiparts: nesting levels / re-parsed bytes | 8 / 4 x the mail size |
+
+The TAR header limits count what `tarfile` reads in front of a member's data, whatever its form; a tar beyond one of them is refused as a
+whole (`TAR-Archiv: ... Kopfdaten ...`). Within them, header parsing stays below about 150 MB (measured worst case, Python 3.13: 122 MB for
+64 paths of 250 KB with 4-byte characters).
 
 Declared sizes (ZIP, TAR) are only a cheap pre-check. The bytes that actually decode are charged to the budget.
 
@@ -335,7 +366,8 @@ Declared sizes (ZIP, TAR) are only a cheap pre-check. The bytes that actually de
 `ValueError` texts a host can see from the `extract_*` functions (German; nested containers never raise, they become stubs carrying the text):
 
 - `Ungültiges ZIP-Archiv`, `Ungültiges TAR-Archiv`, `Ungültiges TAR-Archiv (zu viele Datenströme)`,
-  `Ungültiges TAR-Archiv (unvollständig komprimiert)`, `Ungültige MSG-Datei`.
+  `Ungültiges TAR-Archiv (unvollständig komprimiert)`, `Ungültige MSG-Datei`,
+  `MSG-Datei: Rechenaufwand zu hoch`, `MSG-Datei: zu viele Einträge im Verzeichnis`.
 - `ZIP-Archiv enthält zu viele Einträge (<n> > 500).` and `TAR-Archiv enthält zu viele Einträge (> 500).` (a flat top-level archive with more than
   500 entries is refused; the declared entry count is checked first against 10 times the limit).
 - `ZIP-Archiv würde unkomprimiert <size> belegen (Limit: ...)`, `TAR-Archiv würde unkomprimiert ...`, `... überschreitet beim Entpacken das Limit von ...`
@@ -375,7 +407,7 @@ Behaviour shared with extract-msg is pinned in `tests/test_msg_parity.py`; the d
 
 ## Versioning/Changelog
 
-The version is `0.2.0` (`pyproject.toml`, `belegtool_archives/__init__.py`); see [CHANGELOG.md](CHANGELOG.md) for everything that
+The version is `0.2.1` (`pyproject.toml`, `belegtool_archives/__init__.py`); see [CHANGELOG.md](CHANGELOG.md) for everything that
 changed compared with 0.1.0, including the host-visible behaviour changes (names, stub labels, limits). A host that pins a tag must
 re-run its own tests when moving from `v0.1.0` to `v0.2.0`; the host suite of DigitalerUnterlagenOrdner was run against the 0.2.0 line
 without new failures (24 known Windows-only failures on Linux, identical to 0.1.0).

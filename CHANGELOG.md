@@ -2,6 +2,51 @@
 
 Format: newest first. Behaviour changes that a host can notice are marked **(host-visible)**.
 
+## 0.2.1 - 2026-12-13
+
+Audit of 0.2.0 plus the ZIP name fix. The public API is unchanged.
+
+### Resource limits (security)
+
+- TAR: everything `tarfile` reads in front of a member's data (PAX records, GNU long names, sparse maps in extension blocks or in the
+  data area, chains of these) is metered on the stream: 256 KiB per member, 16 MiB per import. Global PAX records: 64, 4 KiB together.
+  PAX records and sparse segments kept on members: 100 000 per import. A tar beyond that is refused with its reason
+  (**host-visible**); formerly a few KB of tar.gz could allocate gigabytes. A member name over 65 535 characters becomes a stub
+  (`Name zu lang`).
+- TAR: member data is read in 64 KiB pieces. A sparse member with many segments kept the CPU busy for minutes (the stdlib joins one
+  large read segment by segment, quadratically). A member whose read fails now counts against the work budget.
+- TAR: broken sparse maps and numbers are reported as `Ungültiges TAR-Archiv`.
+- MSG: names longer than 8192 characters (subject, file and display names, content id, MIME tag) are cut in the middle. Property
+  streams are capped at 256 KiB (message) and 64 KiB (attachment), formerly 4 MiB and 1 MiB.
+- MSG: CPU bombs closed (a file of a few hundred KB kept the import busy for minutes). Directory lookups are no longer linear, one
+  file may have 100 000 directory entries and hand out twice its size in stream bytes (shared sectors are refused), and header fields
+  that made `olefile` allocate without bound are checked first. Directory entries, failed RTF checksums and decoded RTF are
+  charged to one cost budget per import that grows with the size of the input, so ordinary mail collections stay below it (see README). New
+  reasons: `Rechenaufwand zu hoch`, `zu viele Einträge im Verzeichnis`, `Datenbereiche mehrfach belegt` (**host-visible**). The
+  buffers of a `.msg` are released right after its import.
+- MSG: **(host-visible)** a body imported without its formatting (RTF or HTML skipped or damaged) now gets a second node
+  `<mail name> (Formatierung) – nicht importierbar (<reason>)`; formerly the plain text replaced it without a word.
+- ZIP: the entry count is also taken from the central directory itself, so a forged count no longer gets past the early check.
+  The end-of-central-directory record is located the way `zipfile` does it, and every place a zip64 record may be read from is
+  counted, so a signature inside an offset field or a decoy record cannot hide the directory from that check.
+
+### Behaviour (host-visible)
+
+- **(host-visible)** A mail part with an RFC 2231 file name the stdlib cannot decode (`utf-16''`, `idna''`, `undefined''`) is imported as
+  `namenloser Anhang`; formerly the rest of the mail (or its body) was lost. Any other unreadable part becomes a stub
+  (`Teil nicht lesbar`) and the mail goes on.
+- **(host-visible)** A nameless text part AFTER the first attachment of a `multipart/mixed` is no longer taken for a rendering of the body:
+  it gets the stub `kein Dateiname`. An attached mail sent base64 encoded is decoded.
+- **(host-visible)** Formerly silent, now a stub: ZIP data in front of the archive (concatenated ZIPs), a ZIP directory entry with data,
+  an archive holding only macOS system files, TAR entries of unknown type.
+- **(host-visible)** Stubs that had no reason have one now (mail body converter, empty or unreadable `.msg` attachment, unreadable mail).
+- **(host-visible)** RTF de-encapsulation keeps `\par`, `\line` and `\tab` in HTML bodies, and quotes, dashes and bullets
+  (`\ldblquote`, `\endash`, ...) in HTML and text. Such a word or symbol right after `\uN` is that character's fallback and is skipped,
+  so the character appears once.
+- **(host-visible)** ZIP members made on Unix/macOS with UTF-8 names but without the UTF-8 flag keep their umlauts (`Beläg.pdf` no longer
+  becomes `Bel├ñg.pdf`), also with no-break spaces, soft hyphens or joiners in them. DOS/Windows entries and names that are not valid
+  UTF-8 are still read as cp437.
+
 ## 0.2.0 - 2026-12-04
 
 Result of the 2026-11-29 audit rounds (12 hardening rounds, then a final audit loop of 4 passes) on top of 0.1.0. The public API is

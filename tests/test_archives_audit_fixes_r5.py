@@ -254,7 +254,7 @@ def test_e3_msg_children_dedup_names(monkeypatch):
         def attachments(self):
             return [Att("image001.pdf"), Att("image001.pdf")]
 
-    monkeypatch.setattr(archives.msg_reader, "open_msg", lambda data: Msg())
+    monkeypatch.setattr(archives.msg_reader, "open_msg", lambda data, meter=None: Msg())
     out = archives.extract_email_to_structure(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 8)
     names = [n["name"] for n in out if "content" in n]
     assert "image001.pdf" in names and "image001 (2).pdf" in names

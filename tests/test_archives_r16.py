@@ -357,7 +357,8 @@ def test_a_text_body_still_wins_over_the_refused_rtf(monkeypatch):
     monkeypatch.setattr(rtf_deencap, "_MAX_RTF_SPECIALS", 50)
     seen, conv = _recorder()
     tree = archives.extract_email_to_structure(msg(body="plain text body", rtf=lzfu_compressed(_complex_rtf(100))), conv)
-    assert _names(tree) == ["Belege.html"] and b"plain text body" in seen[0][1]
+    assert _names(tree) == ["Belege.html", "Belege (Formatierung) – nicht importierbar (RTF zu komplex)"]
+    assert b"plain text body" in seen[0][1]
 
 
 @needs_msg

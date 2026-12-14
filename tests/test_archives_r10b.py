@@ -87,7 +87,7 @@ _EML = (b"From: a@b.c\r\nTo: d@e.f\r\nSubject: s\r\nMIME-Version: 1.0\r\n"
     (archives.extract_zip_to_structure, _zip([("a.png", b"x")])),
     (archives.extract_tar_to_structure, _tar([("a.png", b"x")])),
     (archives.extract_email_to_structure, _EML),
-])
+], ids=["zip", "tar", "eml"])  # the default ids hold the whole container: too long for PYTEST_CURRENT_TEST on Windows
 def test_positional_convert_member_is_called(fn, data):
     seen = []
 

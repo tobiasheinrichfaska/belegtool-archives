@@ -116,7 +116,7 @@ def test_w3_msg_stub_attachments_hit_member_cap(monkeypatch):
         def attachments(self):
             return [Att() for _ in range(200)]
 
-    monkeypatch.setattr(archives.msg_reader, "open_msg", lambda data: Msg())
+    monkeypatch.setattr(archives.msg_reader, "open_msg", lambda data, meter=None: Msg())
     budget = archives._new_budget()
     out = archives.extract_email_to_structure(CFB, _budget=budget)
     assert budget.members <= 50
@@ -156,7 +156,7 @@ def test_e1_embedded_messages_same_display_name_deduped(monkeypatch):
         def attachments(self):
             return [Att(), Att()]
 
-    monkeypatch.setattr(archives.msg_reader, "open_msg", lambda data: Msg())
+    monkeypatch.setattr(archives.msg_reader, "open_msg", lambda data, meter=None: Msg())
     out = archives.extract_email_to_structure(CFB)
     names = [n["name"] for n in out]
     assert "Re_ Termin.msg" in names and "Re_ Termin (2).msg" in names, names

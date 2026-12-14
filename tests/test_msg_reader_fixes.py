@@ -118,8 +118,8 @@ def test_an_oversized_rtf_body_is_skipped_and_the_plain_text_is_used(monkeypatch
     monkeypatch.setattr(msg_reader, "MAX_RTF_OUTPUT_BYTES", 100)
     rtf = lzfu_compressed(b"{\\rtf1 " + b"a" * 2000 + b"}")
     shape, handed = run(cfb(message_tree("R", "plain", rtf=rtf)))
-    assert shape == [("R.html", False)] and b"plain" in handed[0][1]
-    assert b"aaaa" not in handed[0][1]
+    assert shape == [("R.html", False), ("R (Formatierung) – nicht importierbar (zu groß)", True)]
+    assert b"plain" in handed[0][1] and b"aaaa" not in handed[0][1]
 
 
 def test_the_cap_applies_to_a_bomb_built_from_references_only(monkeypatch):

@@ -17,9 +17,11 @@ compound the caps:
 - total work (bytes read or inflated, never refunded), ``_ARCHIVE_WORK_FACTOR`` times the byte cap;
 - the top-level input container, ``_ARCHIVE_MAX_INPUT_BYTES_FACTOR`` times the byte cap, checked before parsing;
 - nesting depth (``_ARCHIVE_MAX_DEPTH``, anti zip-quine) and total folder depth (``_MAX_TOTAL_FOLDER_DEPTH``);
-- compressed tar streams per tar (``_MAX_TAR_STREAMS``) and EML pre-scan limits (``_EML_*``).
+- compressed tar streams per tar (``_MAX_TAR_STREAMS``), extended tar headers and member names (``_TAR_MAX_*``)
+  and EML pre-scan limits (``_EML_*``); ``.msg`` name and property streams are bounded in ``msg_reader``.
 """
 
+import base64
 import datetime as _datetime
 import io
 import logging
@@ -28,6 +30,7 @@ import os
 import re
 import stat
 import struct
+import unicodedata
 import zipfile
 from email import policy
 from email.headerregistry import HeaderRegistry
@@ -39,6 +42,7 @@ from . import names as _names
 from .budget import ConvertMember, _Budget, _fmt_size  # noqa: F401  (re-exported: tests use archives._Budget)
 from .limits import (BOMB_CAP_BYTES, BOMB_CAP_ENTRIES, ZIP_RATIO_REFUSAL,
                      ZIP_SUSPECT_MEMBER_BYTES, ZIP_SUSPECT_RATIO, unsupported_zip_member)
+from .tar_guard import open_guarded_tar
 
 logger = logging.getLogger("belegtool_archives")
 
@@ -111,6 +115,13 @@ def _not_importable(name: str, reason: str = "") -> Dict[str, Any]:
     }
 
 
+def _report_ignored(result: List[Dict[str, Any]], budget: "_Budget", name: str) -> None:
+    """A visible node for input that is left out on purpose (it counts as a member while there is room)."""
+    if budget.can_take_member():
+        budget.take_member()
+    result.append(_not_importable(name, reason="ignoriert"))
+
+
 # Schutz vor Bomben / riesigen Containern — shared across ALL container paths
 # (zip, tar AND email): cap the number of members/parts processed and a running
 # total of decoded bytes.
@@ -126,6 +137,11 @@ _ARCHIVE_WORK_FACTOR = 4
 # ~51 MB). A decode the work budget cannot pay is refused as 'RTF zu komplex'.
 _RTF_WORK_PER_SPECIAL = 256
 _WORK_MSG = "Gesamtmenge entpackter Daten überschreitet das Limit"
+# Modelled CPU time (~1 us per unit) the .msg path of ONE import may spend (budget.CostMeter): a floor plus a share for
+# every byte of the input, so ordinary mail never reaches it while a small file that multiplies itself (archive ratio,
+# repeated RTF) is stopped. See msg_reader for the numbers.
+_MSG_COST_BUDGET = msg_reader.DEFAULT_COST_BUDGET
+_MSG_COST_PER_INPUT_BYTE = msg_reader.COST_PER_INPUT_BYTE
 
 # Cap for the RAW input container (read fully into memory before any guard runs):
 # factor x the byte cap, read lazily so a monkeypatched byte cap applies. Enforced at the
@@ -150,6 +166,16 @@ _ARCHIVE_MAX_DEPTH = 10
 # folds into the leaf name / a "zu tief verschachtelt" stub, exactly like the
 # per-member _MAX_PATH_DEPTH cap. Guarded by tests/test_archive_total_depth.py.
 _MAX_TOTAL_FOLDER_DEPTH = 120
+
+# TAR header budgets (see tar_guard.py). A long name needs a few KB, macOS/Linux extended attributes some KB per file
+# (Linux caps one attribute at 64 KB; base64 and a second spelling still fit).
+_TAR_MAX_EXT_HEADER_BYTES = 256 << 10        # header data of ONE member (PAX, GNU long names, sparse maps)
+_TAR_MAX_EXT_HEADER_TOTAL = 16 << 20         # all of it in one import (500 members: 32 KB each)
+_TAR_MAX_GLOBAL_RECORDS = 64                 # global records are copied into EVERY member (git archive writes one)
+_TAR_MAX_GLOBAL_CHARS = 4096                 # ... and their keys and values together
+_TAR_MAX_RECORDS_TOTAL = 100_000             # PAX records + sparse segments kept on members, one import
+_TAR_MAX_NAME = 65535                        # characters of one member name: what a ZIP name can hold at most
+_TAR_SILENT_TYPES = (b"V", b"D")             # GNU volume label / incremental dump directory: no file content
 
 # Member extensions that are themselves containers — recursed into, not converted.
 _NESTABLE_EXTS = {".zip", ".tar", ".tgz", ".tbz2", ".tbz", ".txz", ".eml", ".msg"}
@@ -297,7 +323,7 @@ def _new_budget(convert_member: Optional[ConvertMember] = None) -> "_Budget":
     # Read the module constants at call time so monkeypatched caps take effect.
     return _Budget(_ARCHIVE_MAX_UNCOMPRESSED_BYTES, _ARCHIVE_MAX_MEMBERS, _ARCHIVE_MAX_DEPTH,
                    convert_member, max_work=_ARCHIVE_WORK_FACTOR * _ARCHIVE_MAX_UNCOMPRESSED_BYTES,
-                   max_parse_cost=_EML_COST_BUDGET, max_lines=_EML_MAX_LINES_TOTAL)
+                   max_parse_cost=_EML_COST_BUDGET, max_lines=_EML_MAX_LINES_TOTAL, max_msg_cost=_MSG_COST_BUDGET)
 
 
 def _budget_for(budget: Optional["_Budget"], convert_member: Optional[ConvertMember]) -> "_Budget":
@@ -463,30 +489,71 @@ def _member_result(content: bytes, name: str, depth: int, budget: "_Budget",
         return _not_importable(name, reason=str(e) or "Konvertierung fehlgeschlagen")
 
 
+def _find_eocd(data: bytes) -> int:
+    """Offset of the End-Of-Central-Directory record, located exactly as ``zipfile`` does (-1: none): first a record
+    without comment at the very end (its fields may themselves contain the signature), only then the last signature in
+    the comment window."""
+    size = len(data)
+    if size >= 22 and data[-22:-18] == b"PK\x05\x06" and data[-2:] == b"\0\0":
+        return size - 22
+    i = data.rfind(b"PK\x05\x06", max(0, size - (1 << 16) + 1 - 22))
+    return i if 0 <= i <= size - 22 else -1
+
+
 def _declared_zip_entries(data: bytes) -> Optional[int]:
-    """Total entry count declared by the End-Of-Central-Directory record (zip64 aware), read
-    BEFORE ``ZipFile`` builds one ZipInfo per entry. None when no EOCD is found."""
-    tail_start = max(0, len(data) - (1 << 16) - 22)
-    i = data.rfind(b"PK\x05\x06", tail_start)
-    if i < 0 or i + 22 > len(data):
+    """Entry count of the central directory, read BEFORE ``ZipFile`` builds one ZipInfo per entry: the larger of the
+    count declared by the End-Of-Central-Directory record (zip64 aware) and the records in the directory itself.
+    None when no EOCD is found."""
+    i = _find_eocd(data)
+    if i < 0:
         return None
     total = struct.unpack_from("<H", data, i + 10)[0]
-    # CPython's zipfile uses the zip64 record whenever a zip64 locator sits right before the EOCD,
-    # whatever the classic count says: so do we (the larger of both is the declared count).
+    classic = i - struct.unpack_from("<I", data, i + 12)[0]  # start of the directory the classic record declares
+    starts = []
+    # ``zipfile`` versions differ in where they look for the zip64 record when a locator sits right before the EOCD
+    # (at the locator's offset, or 56 bytes before the locator, else the classic record): cover every candidate, so
+    # a decoy at one place cannot shrink what another version reads.
     if i >= 20 and data[i - 20:i - 16] == b"PK\x06\x07":
-        rec = struct.unpack_from("<Q", data, i - 20 + 8)[0]  # offset of the zip64 EOCD record
-        if 0 <= rec <= len(data) - 56 and data[rec:rec + 4] == b"PK\x06\x06":
-            total = max(total, struct.unpack_from("<Q", data, rec + 32)[0])
-    return total
+        adjacent = i - 76
+        for rec in (adjacent, struct.unpack_from("<Q", data, i - 12)[0]):
+            if 0 <= rec <= len(data) - 56 and data[rec:rec + 4] == b"PK\x06\x06":
+                total = max(total, struct.unpack_from("<Q", data, rec + 32)[0])
+                size = struct.unpack_from("<Q", data, rec + 40)[0]
+                starts += [rec - size, i - 76 - size]
+        if not (adjacent >= 0 and data[adjacent:adjacent + 4] == b"PK\x06\x06"):
+            starts.append(classic)
+    else:
+        starts.append(classic)
+    # The count fields can be forged; CPython reads the central directory by its SIZE. Count its record signatures.
+    return max(total, data.count(b"PK\x01\x02", max(0, min(starts)), i))
 
 
 _ZIP_ENCRYPTED_REASON = "verschlüsselt (Passwort erforderlich)"
+
+_ZIP_UTF8_FLAG = 0x800
+_ZIP_UNIX_SYSTEMS = (3, 19)  # "version made by": Unix, OS X
+
+
+def _member_name(info: zipfile.ZipInfo) -> str:
+    """The member's name. macOS and Unix zippers write UTF-8 without the UTF-8 flag, which zipfile reads as cp437
+    ("Beläg" -> "Bel├ñg"). Reinterpreted only when ALL hold: flag not set, entry made on a Unix system (DOS/Windows
+    entries really are code page names), the bytes are valid UTF-8 and the result holds no control characters."""
+    name = info.filename
+    if info.flag_bits & _ZIP_UTF8_FLAG or info.create_system not in _ZIP_UNIX_SYSTEMS or name.isascii():
+        return name
+    try:
+        decoded = name.encode("cp437").decode("utf-8")
+    except UnicodeError:
+        return name
+    return name if any(unicodedata.category(c) == "Cc" for c in decoded) else decoded
 
 
 def _member_refusal(info: zipfile.ZipInfo) -> Optional[str]:
     """Stub reason when a ZIP member is refused WITHOUT being read (None when it is read). The single source for the
     declared-size pre-check and the member loop, so a refused member never counts against the declared sum and can
     never be inflated: unsupported compression method, encrypted flag, ratio-guard suspect (declared sizes only)."""
+    if info.filename.endswith("/"):  # only listed when it carries data (see the member filter)
+        return "Ordnereintrag mit Daten"
     unsafe = unsupported_zip_member(info)
     if unsafe:
         return unsafe
@@ -534,6 +601,8 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
 
     namer = _MemberNamer()
     data = _read_input(path_or_bytes, _budget is None)
+    if _budget is None:
+        budget.credit_input(len(data) * _MSG_COST_PER_INPUT_BYTE)
 
     declared = _declared_zip_entries(data)
     if declared is not None and declared > 10 * budget.max_members:
@@ -554,8 +623,8 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
         except (UnicodeError, struct.error, OverflowError, EOFError, ValueError) as e:
             raise ValueError("Ungültiges ZIP-Archiv") from e
         with zf:
-            members = [info for info in infos if not info.filename.endswith("/")
-                       and not _is_os_metadata(info.filename)]
+            content_infos = [info for info in infos if not info.filename.endswith("/") or info.file_size]
+            members = [info for info in content_infos if not _is_os_metadata(info.filename)]
 
             # Per-container cheap pre-checks against ZIP-Bomben (declared sizes).
             if len(members) > budget.max_members:
@@ -582,7 +651,7 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
                 # not a leaf literally named "ordner/datei.pdf"; siblings merge. The
                 # per-member path cap shrinks as the TOTAL depth budget runs out.
                 folders, base = namer.name(
-                    info.filename, _MAX_TOTAL_FOLDER_DEPTH - _folder_depth)
+                    _member_name(info), _MAX_TOTAL_FOLDER_DEPTH - _folder_depth)
                 if not budget.can_take_member():
                     result.append(_not_importable("Weitere Einträge", reason="Limit überschritten"))
                     break
@@ -656,6 +725,13 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
                     content, base, _depth, budget, _folder_depth + len(folders), charged)
                 content = b""  # a refunded container must not stay alive
                 _insert_by_path(result, folders, node)
+
+            if content_infos and not members:
+                _report_ignored(result, budget, "Nur Systemdateien")
+            # Another complete ZIP in front of this one (concatenated files): zipfile only sees the last one.
+            first = min((info.header_offset for info in infos), default=0)
+            if first > 0 and data.find(b"PK\x03\x04", 0, first) >= 0 and data.find(b"PK\x05\x06", 0, first) >= 0:
+                _report_ignored(result, budget, "<Weitere Daten vor dem Archiv>")
     except (zipfile.BadZipFile, NotImplementedError, RecursionError) as e:
         raise ValueError("Ungültiges ZIP-Archiv") from e
 
@@ -828,6 +904,8 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
 
     namer = _MemberNamer()
     data = _read_input(path_or_bytes, _budget is None, lenient=True)
+    if _budget is None:
+        budget.credit_input(len(data) * _MSG_COST_PER_INPUT_BYTE)
 
     try:
         data, compressed, trailing = _inflate_tar_stream(data, budget)
@@ -837,10 +915,13 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
     try:
         # PLAIN tar only: the stream above is already inflated; auto-detection
         # ("r:*") would inflate a still-compressed inner layer UNBOUNDED again.
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
+        with open_guarded_tar(data, budget, max_member=_TAR_MAX_EXT_HEADER_BYTES,
+                              max_total=_TAR_MAX_EXT_HEADER_TOTAL, max_global_records=_TAR_MAX_GLOBAL_RECORDS,
+                              max_global_chars=_TAR_MAX_GLOBAL_CHARS, max_records=_TAR_MAX_RECORDS_TOTAL) as tf:
             # Only regular files count toward max_members (like zip, which skips
             # directories); a separate, larger walk guard bounds non-file entries.
             file_members = []
+            system_files = 0
             seen = 0
             walk_limit = 10 * budget.max_members
             while True:
@@ -852,8 +933,13 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
                     raise ValueError(
                         f"TAR-Archiv enthält zu viele Einträge (> {walk_limit})."
                     )
-                # links become a visible stub below (never opened or followed); dirs/FIFOs/devices stay skipped
-                if (m.isfile() or m.islnk() or m.issym()) and not _is_os_metadata(m.name):
+                # links and unknown types become a visible stub below (never opened or followed); dirs/FIFOs/devices
+                # stay skipped. An over-long name is not even split into its path (cost grows with its length).
+                unknown = m.type not in tarfile.SUPPORTED_TYPES and m.type not in _TAR_SILENT_TYPES
+                if m.isfile() or m.islnk() or m.issym() or unknown:
+                    if len(m.name) <= _TAR_MAX_NAME and _is_os_metadata(m.name):
+                        system_files += 1
+                        continue
                     file_members.append(m)
                     if len(file_members) > budget.max_members:
                         raise ValueError(
@@ -876,14 +962,20 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
             for member in file_members:
                 # Keep the tar's own subfolders as folder nodes (and distinct basenames
                 # across folders) instead of flattening every member to its basename.
+                too_long = len(member.name) > _TAR_MAX_NAME
                 folders, base = namer.name(
-                    member.name, _MAX_TOTAL_FOLDER_DEPTH - _folder_depth)
+                    member.name[-_MAX_LEAF_NAME:].rsplit("/", 1)[-1] if too_long else member.name,
+                    _MAX_TOTAL_FOLDER_DEPTH - _folder_depth)
                 if not budget.can_take_member():
                     result.append(_not_importable("Weitere Einträge", reason="Limit überschritten"))
                     break
                 budget.take_member()
+                if too_long:
+                    _insert_by_path(result, folders, _not_importable(base, reason="Name zu lang"))
+                    continue
                 if not member.isfile():  # hard / symbolic link: placeholder only, the target is never touched
-                    _insert_by_path(result, folders, _not_importable(base, reason="Verknüpfung"))
+                    why = "Verknüpfung" if member.islnk() or member.issym() else "unbekannter Eintragstyp"
+                    _insert_by_path(result, folders, _not_importable(base, reason=why))
                     continue
                 if budget.read_room + stream_credit <= 0:  # spent budget degrades, never aborts
                     _insert_by_path(result, folders, _not_importable(base, reason="Limit überschritten"))
@@ -891,11 +983,28 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
                 try:
                     f = tf.extractfile(member)
                     if f is None:
-                        _insert_by_path(result, folders, _not_importable(base))
+                        _insert_by_path(result, folders, _not_importable(base, reason="nicht lesbar"))
                         continue
                     remaining = budget.read_room + stream_credit
                     work_bound = budget.work_bound
-                    content = f.read(remaining + 1)
+                    # In chunks: for a sparse member tarfile joins one request segment by segment with ``buf +=``,
+                    # which is quadratic in segments x request size.
+                    got = 0
+                    chunks = []
+                    try:
+                        while got <= remaining:
+                            chunk = f.read(min(1 << 16, remaining + 1 - got))
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                            got += len(chunk)
+                    except Exception:
+                        # A read that fails late is not free: the work counts, and the stream credit it used is spent.
+                        stream_credit -= min(got, stream_credit)
+                        budget.take_work(min(got, max(0, budget.work_remaining)))
+                        raise
+                    content = b"".join(chunks)
+                    chunks = []
                     if len(content) > remaining:
                         # Charge what was decoded BEFORE failing (parity with the zip
                         # loop): nested retries must not redo budget-sized work free.
@@ -923,14 +1032,15 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
                 except _ArchiveTooLarge:
                     raise
                 except Exception as e:
-                    _insert_by_path(result, folders, _not_importable(base, reason=str(e)))
+                    _insert_by_path(result, folders, _not_importable(base, reason=str(e) or "nicht lesbar"))
+
+            if system_files and not file_members:
+                _report_ignored(result, budget, "Nur Systemdateien")
 
             # Data behind the first end-of-archive marker (a second tar appended, tar + NUL block + tar) is
             # never parsed: say so instead of dropping it silently. A pure-NUL tail is normal block padding.
             if trailing or _RE_NON_NUL.search(data, tf.offset) is not None:
-                if budget.can_take_member():
-                    budget.take_member()
-                result.append(_not_importable("<Weitere Daten nach Archivende>", reason="ignoriert"))
+                _report_ignored(result, budget, "<Weitere Daten nach Archivende>")
     except (tarfile.TarError, RecursionError, RuntimeError) as e:
         # RecursionError (hundreds of chained LongLink/PAX headers make tf.next() recurse)
         # is a RuntimeError subclass; nested containers degrade through _extract_nested.
@@ -1052,6 +1162,11 @@ class _EmlHeaderTooComplex(ValueError):
     """A header value the stdlib parser must not be given (size / per-mail cost budget)."""
 
 
+# An RFC 2231 parameter ('name*=', 'filename*0*='). With some charsets (utf-16, idna, undefined) the stdlib raises a
+# UnicodeError while parsing the header, on every access to the part.
+_RE_EXT_PARAM = re.compile(r";\s*[^;=\s]+\*(?:\d+\*?)?\s*=[^;]*")
+
+
 class _GuardedHeaderRegistry(HeaderRegistry):
     """Per-mail ``header_factory``: charges every fetch of a structured field and refuses an over-complex value BEFORE
     the stdlib parses it, wherever the parser or our code fetches it (the stdlib calls the factory lazily, on every
@@ -1101,7 +1216,19 @@ class _GuardedHeaderRegistry(HeaderRegistry):
             limit = self.budget.max_parse_cost if shared else _EML_COST_BUDGET_PER_MAIL
             raise _EmlHeaderTooComplex(
                 f"E-Mail enthält zu viele Kopfzeilen mit strukturierten Feldern (> {limit // 1000} ms Parse-Aufwand)")
-        return super().__call__(name, value)
+        try:
+            return super().__call__(name, value)
+        except RecursionError:
+            raise
+        except Exception:
+            if lname not in ("content-type", "content-disposition"):
+                raise
+        try:
+            return super().__call__(name, _RE_EXT_PARAM.sub("", value))
+        except RecursionError:
+            raise
+        except Exception:
+            return super().__call__(name, value.split(";", 1)[0])
 
 
 class _VerbatimPolicy(policy.Compat32):
@@ -1440,8 +1567,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
             return {"name": filename, "content": _check_pdf(_convert(budget, content, filename))}
         except (_InvalidPdf, _OutputTooLarge, _ConverterOutputInvalid) as e:
             return _not_importable(filename, reason=str(e))
-        except Exception:
-            return _not_importable(filename)
+        except Exception as e:
+            return _not_importable(filename, reason=str(e) or "Konvertierung fehlgeschlagen")
 
     def _member_for_attachment(content: bytes, name: str, depth: int = _depth,
                                folder_depth: int = _folder_depth, charged: int = 0) -> Dict[str, Any]:
@@ -1452,7 +1579,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
             return {"name": name, "content": _check_pdf(_convert(budget, content, name))}
         except Exception as e:
             logger.warning("Anhang nicht importierbar (%s)", type(e).__name__)  # never names or messages (PII)
-            return _not_importable(name, reason=str(e))
+            return _not_importable(name, reason=str(e) or "Konvertierung fehlgeschlagen")
 
     def _charge_rtf(specials: int) -> bool:
         """Work charge for decoding an RTF with ``specials`` tokens (~0.75 us each in pure Python); False when the
@@ -1484,6 +1611,9 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
             pass
         try:
             body = message.main_body(cap=room)
+        except msg_reader.MsgTooCostly as e:      # refused BEFORE the work: nothing to charge to the work budget
+            body = None
+            _counted_stub(base_name, str(e))
         except msg_reader.MsgTooLarge:
             body = None
             # The failed read did decode up to the cap: charge that (bounded by the remaining work),
@@ -1514,6 +1644,11 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                     out.append(_not_importable(file_name, reason="zu groß"))
         elif not out:
             _counted_stub(base_name)
+
+        # A body was imported without its formatting: say so (not counted, so it never pushes out an attachment).
+        lost = getattr(message, "formatting_lost", lambda: None)()
+        if body and lost and body[0] != ".rtf":
+            out.append(_not_importable(uniq(_safe_leaf_name(f"{base_name} (Formatierung)", "Mail")), reason=lost))
 
         # Anhänge
         for att in message.attachments():
@@ -1559,10 +1694,12 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                         out.append(_member_for_attachment(data_att, fname, depth, folder_depth,
                                                           len(data_att)))
                 else:
-                    out.append(_not_importable(fname))
+                    out.append(_not_importable(fname, reason="leer"))
+            except msg_reader.MsgTooCostly as e:
+                out.append(_not_importable(fname, reason=str(e)))
             except Exception as e:
                 logger.warning("MSG-Anhang konnte nicht gelesen werden (%s)", type(e).__name__)
-                out.append(_not_importable(fname if fname else "Anhang"))
+                out.append(_not_importable(fname if fname else "Anhang", reason="nicht lesbar"))
         return out
 
     def _embedded_message(att, fname: str, depth: int, folder_depth: int) -> Dict[str, Any]:
@@ -1579,6 +1716,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
     result = []
 
     data = _read_input(path_or_bytes, _budget is None)
+    if _budget is None:
+        budget.credit_input(len(data) * _MSG_COST_PER_INPUT_BYTE)
 
     # Routing: ein .msg ist ein CFB-Container — dessen Signatur entscheidet ZUERST.
     # Der Marker-Schnüffler allein leitete ein .msg fehl, sobald irgendwo in den
@@ -1737,78 +1876,95 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
             _add_recovered_text("preamble", "Vorspann.txt")
 
             # Anhänge + eingebettete Bilder
+            after_attachment = False
             for part in _leaves(msg):
-                if part is body_part:
-                    continue
-                # Content-free technical parts (signatures, delivery reports) without a file name
-                # are no documents: no stub, no member.
-                if not part.get_filename() and part.get_content_type() in _TECHNICAL_CTYPES:
-                    continue
-                if not budget.can_take_member():
-                    result.append(_not_importable("Weitere Teile", reason="Limit überschritten"))
-                    break
+                try:
+                    if part is body_part:
+                        continue
+                    # Content-free technical parts (signatures, delivery reports) without a file name
+                    # are no documents: no stub, no member.
+                    if not part.get_filename() and part.get_content_type() in _TECHNICAL_CTYPES:
+                        continue
+                    if not budget.can_take_member():
+                        result.append(_not_importable("Weitere Teile", reason="Limit überschritten"))
+                        break
 
-                disp = (part.get("Content-Disposition") or "").lower()
-                fname = part.get_filename()
-                # routing follows 'a file name is declared', naming follows 'something usable is left of it'
-                named = _has_name(fname)
-                if fname:
-                    fname = _safe_leaf_name(fname, "Anhang")
-                maintype = part.get_content_maintype()
-                ctype = part.get_content_type()
+                    disp = (part.get("Content-Disposition") or "").lower()
+                    fname = part.get_filename()
+                    # routing follows 'a file name is declared', naming follows 'something usable is left of it'
+                    named = _has_name(fname)
+                    if fname:
+                        fname = _safe_leaf_name(fname, "Anhang")
+                    maintype = part.get_content_maintype()
+                    ctype = part.get_content_type()
 
-                if ctype == "message/rfc822":
-                    # Attached mail: hand the inner message over as a nested .eml container.
-                    inner = part.get_payload(0) if part.is_multipart() else None
-                    try:
-                        content = inner.as_bytes(policy=_VERBATIM) if inner is not None else None
-                    except Exception:
-                        content = None
-                    if not named:
-                        subj = str(inner["subject"] or "") if inner is not None else ""
-                        fname = (_safe_leaf_name(subj, "Anhang") if _has_name(subj)
-                                 else _nameless_name(att_stamp, ctype))
-                    if not fname.lower().endswith(".eml"):
-                        fname += ".eml"
-                    _add_leaf(content, fname)
-                elif "attachment" in disp or (fname and not (maintype == "image" and "inline" in disp)):
-                    content, why = _decoded(part)
-                    _add_leaf(content, _name_for_ctype(fname, ctype) if named
-                              else _nameless_name(att_stamp, ctype), why)
-                elif maintype == "image":
-                    cid = (part.get("Content-ID") or "").strip("<>")
-                    if named:
-                        fname = _name_for_ctype(fname, ctype)
-                    else:
-                        fname = _nameless_name(att_stamp, ctype)
-                    content, why = _decoded(part)
-                    _add_leaf(content, fname, why)
-                elif maintype not in ("multipart", "text"):
-                    # No filename, no disposition (e.g. bare application/pdf): an attachment named
-                    # after its content type; stubbed only when empty / undecodable.
-                    content, why = _decoded(part)
-                    _add_leaf(content, _nameless_name(att_stamp, ctype), why)
-                elif maintype == "multipart":
-                    # nested multipart whose boundary is unusable (is_multipart() False): a stub, not silence
+                    after_attachment = (after_attachment or maintype not in ("text", "multipart")
+                                        or bool(fname) or "attachment" in disp)
+                    if ctype == "message/rfc822":
+                        # Attached mail: hand the inner message over as a nested .eml container.
+                        inner = part.get_payload(0) if part.is_multipart() else None
+                        try:
+                            content = inner.as_bytes(policy=_VERBATIM) if inner is not None else None
+                        except Exception:
+                            content = None
+                        if (content is not None and inner is not None and not inner.keys()
+                                and str(part.get("Content-Transfer-Encoding") or "").strip().lower() == "base64"):
+                            try:
+                                content = base64.b64decode(content)
+                            except ValueError:
+                                pass  # not base64 after all: hand it over as it is
+                        if not named:
+                            subj = str(inner["subject"] or "") if inner is not None else ""
+                            fname = (_safe_leaf_name(subj, "Anhang") if _has_name(subj)
+                                     else _nameless_name(att_stamp, ctype))
+                        if not fname.lower().endswith(".eml"):
+                            fname += ".eml"
+                        _add_leaf(content, fname)
+                    elif "attachment" in disp or (fname and not (maintype == "image" and "inline" in disp)):
+                        content, why = _decoded(part)
+                        _add_leaf(content, _name_for_ctype(fname, ctype) if named
+                                  else _nameless_name(att_stamp, ctype), why)
+                    elif maintype == "image":
+                        cid = (part.get("Content-ID") or "").strip("<>")
+                        if named:
+                            fname = _name_for_ctype(fname, ctype)
+                        else:
+                            fname = _nameless_name(att_stamp, ctype)
+                        content, why = _decoded(part)
+                        _add_leaf(content, fname, why)
+                    elif maintype not in ("multipart", "text"):
+                        # No filename, no disposition (e.g. bare application/pdf): an attachment named
+                        # after its content type; stubbed only when empty / undecodable.
+                        content, why = _decoded(part)
+                        _add_leaf(content, _nameless_name(att_stamp, ctype), why)
+                    elif maintype == "multipart":
+                        # nested multipart whose boundary is unusable (is_multipart() False): a stub, not silence
+                        budget.take_member()
+                        result.append(_not_importable(_uniq("Anhang"), reason="MIME-Struktur nicht lesbar"))
+                    elif maintype == "text" and not (
+                            id(part) in alt_ids
+                            or (ctype in ("text/plain", "text/html", "text/rtf") and ctype != content_type
+                                and not after_attachment)):
+                        # Nameless text leaf (calendar/vcard ...): renderings of the body are the text leaves of a
+                        # multipart/alternative, and plain/html/rtf of another type than the body that stand before the
+                        # first attachment (mailers that use multipart/mixed for it). The rest gets a stub.
+                        if ctype == "text/calendar":
+                            if has_cal_file is None:
+                                has_cal_file = any(_is_cal_file(q) for q in _leaves(msg))
+                            if has_cal_file:
+                                continue  # the invite is also attached as a real file: no phantom stub
+                        budget.take_member()
+                        why_nameless = ("Kalendereintrag" if ctype == "text/calendar"
+                                        else "Kontakt (vCard)" if ctype in ("text/vcard", "text/x-vcard")
+                                        else "kein Dateiname")
+                        result.append(_not_importable(
+                            _uniq(_nameless_name(att_stamp, ctype)), reason=why_nameless))
+                except (_EmlHeaderTooComplex, RecursionError):
+                    raise
+                except Exception as e:
+                    logger.warning("Mail-Teil nicht lesbar (%s)", type(e).__name__)
                     budget.take_member()
-                    result.append(_not_importable(_uniq("Anhang"), reason="MIME-Struktur nicht lesbar"))
-                elif maintype == "text" and not (
-                        id(part) in alt_ids
-                        or (ctype in ("text/plain", "text/html", "text/rtf") and ctype != content_type)):
-                    # Nameless text leaf (calendar/vcard ...): only plain/html/rtf of another type than the
-                    # body (or any text leaf of a multipart/alternative) are renderings of it; the rest
-                    # gets a stub.
-                    if ctype == "text/calendar":
-                        if has_cal_file is None:
-                            has_cal_file = any(_is_cal_file(q) for q in _leaves(msg))
-                        if has_cal_file:
-                            continue  # the invite is also attached as a real file: no phantom stub
-                    budget.take_member()
-                    why_nameless = ("Kalendereintrag" if ctype == "text/calendar"
-                                    else "Kontakt (vCard)" if ctype in ("text/vcard", "text/x-vcard")
-                                    else "kein Dateiname")
-                    result.append(_not_importable(
-                        _uniq(_nameless_name(att_stamp, ctype)), reason=why_nameless))
+                    result.append(_not_importable(_uniq("Anhang"), reason="Teil nicht lesbar"))
             _add_recovered_text("epilogue", "Nachspann.txt")
             if mime_broken and budget.can_take_member():
                 budget.take_member()
@@ -1823,13 +1979,19 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
         except Exception as e:
             # Type only: exception messages and tracebacks can carry names/payload (PII).
             logger.error("[extract_email_to_structure] Ausnahme beim Parsen der EML (%s)", type(e).__name__)
-            result.append(_not_importable("Unbekannte E-Mail"))
+            result.append(_not_importable("Unbekannte E-Mail", reason="nicht lesbar"))
 
     # .msg
     else:
         try:
-            message = msg_reader.open_msg(data)
-            result.extend(_msg_children(message, _depth, _folder_depth))
+            message = msg_reader.open_msg(data, meter=budget.msg_meter)
+            try:
+                result.extend(_msg_children(message, _depth, _folder_depth))
+            finally:
+                getattr(message, "close", lambda: None)()
+        except msg_reader.MsgTooCostly as e:       # the reason reaches the user (a stub when nested)
+            logger.warning("MSG-Datei abgelehnt (%s)", type(e).__name__)
+            raise ValueError(f"MSG-Datei: {e}") from e
         except Exception as e:
             # Ursache mitgeben (Log + __cause__) — "Ungültige MSG-Datei" allein ließ
             # den eigentlichen Fehler (defekter CFB, Reader-Bug) unsichtbar.
