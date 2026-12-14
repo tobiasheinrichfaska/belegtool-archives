@@ -77,10 +77,11 @@ def test_formatting_skipped_for_the_budget_is_reported(monkeypatch, body):
 
 
 @pytest.mark.parametrize("rtf, reason", [
-    (literal_lzfu(HTML)[:12] + b"\0\0\0\0" + literal_lzfu(HTML)[16:], "RTF beschädigt"),
-    (msg_fixture.lzfu_uncompressed(b"{\\rtf1\\fromhtml1 " + b"{}" * 1_000_001 + b"}"), "RTF zu komplex"),
-])
+    (lambda: literal_lzfu(HTML)[:12] + b"\0\0\0\0" + literal_lzfu(HTML)[16:], "RTF beschädigt"),
+    (lambda: msg_fixture.lzfu_uncompressed(b"{\\rtf1\\fromhtml1 " + b"{}" * 1_000_001 + b"}"), "RTF zu komplex"),
+], ids=["crc", "complex"])          # built inside the test: collection must work without the msg extras
 def test_formatting_lost_for_another_reason_is_reported(rtf, reason):
+    rtf = rtf()
     names = _names(archives.extract_email_to_structure(msg_fixture.msg(body="Siehe unten.", rtf=rtf)))
     assert any(reason in n and "Formatierung" in n for n in names)
     assert any(n.endswith(".html") for n in names)
