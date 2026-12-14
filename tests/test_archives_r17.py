@@ -489,7 +489,8 @@ def test_a_decode_the_work_budget_cannot_pay_is_refused_as_too_complex(monkeypat
     # a plain text body still wins over the refused RTF
     seen, conv = _recorder()
     tree = archives.extract_email_to_structure(msg(body="plain text body", rtf=lzfu_compressed(rtf)), conv)
-    assert _names(tree) == ["Belege.html"] and b"plain text body" in seen[0][1]
+    assert _names(tree) == ["Belege.html", "Belege (Formatierung) – nicht importierbar (RTF zu komplex)"]
+    assert b"plain text body" in seen[0][1]
 
 
 @needs_msg

@@ -208,10 +208,17 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
   then plain text turned into minimal HTML, then the raw RTF as `.rtf`. An ordinary, non-encapsulated RTF is not converted.
 - MSG: if the HTML or RTF body is too large for the remaining budget, the plain text is used instead. The same holds for an
   encapsulated RTF with more than 2 000 000 braces and control words (decoding costs about 1 microsecond each): it is not unwrapped. Every RTF decode is also charged to the work budget with 256 work bytes per special (1.9 M specials = ~486 MB of the 2000 MB cap: about 4 such messages per import); a decode the budget cannot pay is refused like the cap (`RTF zu komplex`).
-- MSG: all `.msg` work of one import (opening, directory entries, stream reads, RTF checksum and decoding) is charged to one cost budget,
-  because a small crafted file can otherwise repeat the same expensive work for minutes. An RTF the budget cannot pay is skipped and the
-  plain text is used; a mail with no other body, and everything after the budget is used up, becomes a stub `Rechenaufwand zu hoch`.
-  The budget is shared by the whole import, so early mails can use it up for later ones.
+- MSG: a body imported without its formatting is reported by a stub `<mail name> (Formatierung) – nicht importierbar (<reason>)` next to
+  it: `Rechenaufwand zu hoch`, `zu groß`, `RTF zu komplex`, `RTF beschädigt`, `HTML beschädigt` or `Datenbereiche mehrfach belegt`.
+  This stub does not count as a member, so it never pushes out an attachment.
+- MSG: what can multiply a small input is charged to one cost budget per import: directory entries, the pure-Python decoding of compressed
+  RTF and checksums that fail. The budget is 32 000 000 units (about 1 microsecond each) plus 32 per byte of the top-level input; RTF
+  decoding may use 3/4 of it, so about 48 MB of decoded RTF plus 48 bytes per input byte. Distinct mails stay well below that (measured
+  with generated mails only). The exception is a solid-compressed tar (`.tar.xz` etc.) of many near-identical mails, which shrinks like
+  a bomb: beyond the 48 MB their formatting is skipped, with the stub. Plain reads are not charged (streams may not share sectors, so
+  they are linear in the input). Past the budget an RTF is skipped (stub as above; `Rechenaufwand zu hoch` alone for a mail with no other body).
+  Remaining worst case: a crafted input is stopped only by what its own size justifies; from about 40 MB of input on, the work budget
+  (2000 MB of decoded RTF, about 10 minutes of CPU) is the bound. A host that needs a hard time limit has to set one itself.
 
 **EML limits:** the first three are checked on the raw bytes before the MIME tree is built, the guarded header factory below while it is built. A mail that exceeds one of them fails as a whole: a
 top-level `.eml` raises `ValueError`, and a nested one becomes a stub carrying that message.
@@ -331,12 +338,12 @@ with a huge attached original (150 000 empty lines) is accepted. The encoded-wor
 | Path segments per member (folders + file name) / folder depth per import | 24 (23 folders) / 120 |
 | Length of one leaf name | 150 characters |
 | MSG: body stream read | 64 MB |
-| MSG: compressed RTF read / decoded RTF | 8 MB / 8 MB |
-| MSG: directory entries (storages and streams) of one file | 50 000 (more: refused, `zu viele Einträge im Verzeichnis`) |
+| MSG: compressed RTF read / decoded RTF | 32 MB / 32 MB |
+| MSG: directory entries (storages and streams) of one file | 100 000 (more: refused, `zu viele Einträge im Verzeichnis`) |
 | MSG: stream bytes read from one file | twice its size + 64 KB (more: `Datenbereiche mehrfach belegt`) |
-| MSG: processing cost of one import (model microseconds) | 8 000 000 (more: `Rechenaufwand zu hoch`); RTF decoding gets 3/4, about 10 MB of decoded RTF |
+| MSG: processing cost of one import (model microseconds) | 32 000 000 + 32 per input byte (more: `Rechenaufwand zu hoch`); RTF decoding gets 3/4 |
 | MSG: properties of a message / of one attachment | 256 KB / 64 KB |
-| MSG: one name-like string (subject, file or display name, content id, MIME tag) | 8 KB (longer: treated as absent) |
+| MSG: one name-like string (subject, file or display name, content id, MIME tag) | 8192 characters (longer: cut in the middle, start and extension stay) |
 | TAR: header data of one member (PAX, GNU long names, sparse maps) / of all members of one import | 256 KB / 16 MB |
 | TAR: global PAX records / their keys and values together | 64 / 4 KB |
 | TAR: PAX records and sparse segments of all members of one import | 100 000 |

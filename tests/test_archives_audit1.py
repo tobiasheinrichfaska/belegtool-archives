@@ -122,18 +122,18 @@ def test_msg_property_streams_are_bounded_tightly(records, readable):
 # -- MSG: name strings have their own budget (H2) ------------------------------------------------------------------
 
 @pytest.mark.needs_msg
-def test_an_oversized_msg_attachment_name_is_not_decoded():
+def test_an_oversized_msg_attachment_name_is_shortened_not_dropped():
     data = F.msg("S", "text", [{"name": "a" * 20_000 + ".pdf", "short": "kurz.pdf", "data": PDF}])
     att = next(iter(msg_reader.open_msg(data).attachments()))
-    assert att.long_name is None
-    assert "kurz.pdf" in _names(archives.extract_email_to_structure(data))
+    assert len(att.long_name) == msg_reader.MAX_NAME_BYTES and att.long_name.endswith("aaa.pdf")
+    assert any(n.startswith("aaa") and n.endswith(".pdf") for n in _names(archives.extract_email_to_structure(data)))
 
 
 @pytest.mark.needs_msg
-def test_an_oversized_msg_subject_falls_back_to_the_default_name():
+def test_an_oversized_msg_subject_is_shortened_not_dropped():
     data = F.msg("s" * 20_000, "text")
-    assert msg_reader.open_msg(data).subject is None
-    assert _names(archives.extract_email_to_structure(data))[0].startswith("E-Mail")
+    assert msg_reader.open_msg(data).subject == "s" * msg_reader.MAX_NAME_BYTES
+    assert _names(archives.extract_email_to_structure(data))[0].startswith("sss")
 
 
 @pytest.mark.needs_msg

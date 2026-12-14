@@ -133,6 +133,7 @@ def test_bad_crc_rtf_on_shared_sectors_is_charged(monkeypatch):
 def test_rtf_bombs_share_one_budget_and_the_text_body_survives(monkeypatch):
     limit = 200_000
     monkeypatch.setattr(archives, "_MSG_COST_BUDGET", limit)
+    monkeypatch.setattr(archives, "_MSG_COST_PER_INPUT_BYTE", 0)
     counter = _Counter(monkeypatch)
     one = msg_fixture.msg(body="Anbei.", rtf=_rtf_bomb(100_000))
     out = archives.extract_zip_to_structure(_zip(*((f"m{i}.msg", one) for i in range(20))))
@@ -140,22 +141,16 @@ def test_rtf_bombs_share_one_budget_and_the_text_body_survives(monkeypatch):
     assert len(out) == 20
     names = list(_names(out))
     assert sum(n.endswith(".html") for n in names) == 20          # the text body, as minimal HTML
-    assert not any("nicht importierbar" in n for n in names)
+    stubs = [n for n in names if "nicht importierbar" in n]      # every skipped formatting is reported
+    assert stubs and all("(Formatierung)" in n and COST in n for n in stubs)
 
 
 def test_rtf_only_mail_past_the_budget_names_the_reason(monkeypatch):
     monkeypatch.setattr(archives, "_MSG_COST_BUDGET", 100_000)
+    monkeypatch.setattr(archives, "_MSG_COST_PER_INPUT_BYTE", 0)
     one = msg_fixture.msg(body=None, rtf=_rtf_bomb(100_000))
     out = archives.extract_zip_to_structure(_zip(("a.msg", one), ("b.msg", one)))
     assert any(COST in n for n in _names(out))
-
-
-def test_exhausted_budget_stops_the_attachments_with_the_reason(monkeypatch):
-    monkeypatch.setattr(archives, "_MSG_COST_BUDGET", 15_000)
-    data = msg_fixture.msg(attachments=[(f"beleg{i}.pdf", b"%PDF-1.4\n") for i in range(200)])
-    out = archives.extract_email_to_structure(data)
-    assert any(COST in n for n in _names(out))
-    assert len(out) < 200
 
 
 # -- M1 + structure: the container itself ----------------------------------------------------------------------------
@@ -178,6 +173,7 @@ def test_too_many_directory_entries_are_refused_early(monkeypatch):
 
 def test_opening_is_charged_per_entry(monkeypatch):
     monkeypatch.setattr(archives, "_MSG_COST_BUDGET", 20_000)
+    monkeypatch.setattr(archives, "_MSG_COST_PER_INPUT_BYTE", 0)
     tree = msg_fixture.message_tree()
     tree.update({f"z{i:04d}": {} for i in range(400)})
     data = msg_fixture.cfb(tree)

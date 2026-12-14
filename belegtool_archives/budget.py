@@ -23,10 +23,9 @@ Counters
 ``tar_records`` PAX records and sparse segments kept on TAR members, WHOLE import, limit
              ``archives._TAR_MAX_RECORDS_TOTAL`` (never refunded)
 ``msg_meter``  modelled CPU time (about 1 us per unit) of the ``.msg`` path for the WHOLE import
-             (:class:`CostMeter`, limit ``max_msg_cost``, never refunded), charged by ``msg_reader``: every container
-             opened and every directory entry loaded, every stream read (also a repeated read, also a stream that is
-             then rejected), property records, the CRC and the decoding of compressed RTF, and the specials of an RTF
-             de-encapsulation
+             (:class:`CostMeter`, limit ``max_msg_cost`` plus ``credit_input`` for the size of the top-level input,
+             never refunded), charged by ``msg_reader`` for what can multiply a small input: directory entries, decoded
+             compressed RTF and checksums that fail. Plain reads are linear in the input and are not charged
 
 CHARGING RULES (as implemented in ``archives.py``)
 --------------------------------------------------
@@ -147,7 +146,7 @@ def _fmt_size(n: int) -> str:
 class CostMeter:
     """One monotone budget of modelled CPU time. :meth:`charge` is asked BEFORE (or, for decoder output, right after a
     bounded) piece of work; once it refuses, the meter is exhausted and refuses everything further. Optional work with
-    a fallback (decoding an RTF) asks :attr:`decode_room` first and leaves a quarter of the budget to the plain reads."""
+    a fallback (decoding an RTF) asks :attr:`decode_room` first and leaves a quarter of the budget to the directories."""
 
     def __init__(self, limit: int) -> None:
         self.limit = limit
@@ -160,6 +159,9 @@ class CostMeter:
             return False
         self.spent += max(0, units)
         return True
+
+    def grant(self, units: int) -> None:
+        self.limit += max(0, units)
 
     @property
     def decode_room(self) -> int:
@@ -213,6 +215,10 @@ class _Budget:
     def work_bound(self) -> bool:
         """True when the work limit (not the byte budget) is the binding one."""
         return self.work_remaining < self.bytes_remaining
+
+    def credit_input(self, units: int) -> None:
+        """Grow the .msg cost budget by what the top-level input justifies (called once, after reading it)."""
+        self.msg_meter.grant(units)
 
     def take_work(self, n: int) -> None:
         self.work += max(0, n)

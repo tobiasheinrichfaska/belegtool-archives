@@ -14,9 +14,11 @@ from the directory and checked BEFORE a stream is loaded, and compressed RTF is 
 by ``MAX_RTF_BYTES`` and its decoded output by ``MAX_RTF_OUTPUT_BYTES``, which is checked while decoding.
 
 CPU bound: olefile's linear directory lookup is not used, the header fields that size olefile's allocations are
-checked before it parses, the number of directory entries is capped, the stream bytes of one file are limited to a
-small multiple of its size (streams must not share sectors), and every open, directory entry, stream read, property
-record, CRC and decoded byte is charged to one :class:`~.budget.CostMeter` (shared by the whole import).
+checked before it parses, the number of directory entries is capped and the stream bytes of one file are limited to a
+small multiple of its size (streams must not share sectors), so reading is linear in the input and costs nothing extra.
+What can multiply a small input is charged to one :class:`~.budget.CostMeter` shared by the whole import: directory
+entries, decoded compressed RTF and failed CRCs. The importer grows that budget with the size of its
+input, and a body whose formatting is left out says why (:meth:`MsgMessage.formatting_lost`).
 """
 import datetime as _dt
 import html as _html
@@ -40,8 +42,9 @@ from .budget import CostMeter
 #: Largest single stream the reader loads without being told otherwise (bodies; the importer passes the
 #: remaining byte budget for attachments).
 MAX_BODY_BYTES = 64 * 1024 * 1024
-#: Largest name-like string (subject, file and display names, content id, MIME tag): Windows names have 255 characters.
-#: Such strings are cleaned character by character and many attachments may point at the same sectors.
+#: Longest name-like string kept (characters; subject, file and display names, content id, MIME tag): a longer one is
+#: cut in the middle, so its start and extension survive. Windows names have 255 characters; the importer cleans names
+#: character by character, hence the bound.
 MAX_NAME_BYTES = 8 * 1024
 #: Largest ``__properties_version1.0`` stream of a root or embedded message (real ones are a few KB).
 MAX_PROPS_BYTES = 256 * 1024
@@ -50,17 +53,19 @@ MAX_ATTACHMENT_PROPS_BYTES = 64 * 1024
 #: Most property records read from one message stream; further records are ignored.
 MAX_PROPS_RECORDS = 100_000
 #: Largest compressed RTF stream (PidTagRtfCompressed) that is read: the input side of the RTF guard.
-MAX_RTF_BYTES = 8 * 1024 * 1024
+MAX_RTF_BYTES = 32 * 1024 * 1024
 #: Largest decompressed RTF. Enforced WHILE decoding, so a lying ``raw_size`` header cannot bypass it.
-MAX_RTF_OUTPUT_BYTES = 8 * 1024 * 1024
+MAX_RTF_OUTPUT_BYTES = 32 * 1024 * 1024
 #: Largest number of directory entries (storages and streams) of one .msg file. A message has ~100, an attachment
-#: ~15 more: 500 attachments stay below 10 000.
-MAX_DIR_ENTRIES = 50_000
-#: CostMeter limit of a reader used without one (units of about 1 us); the importer passes its own.
-DEFAULT_COST_BUDGET = 8_000_000
+#: ~15 more, a recipient ~10.
+MAX_DIR_ENTRIES = 100_000
+#: Floor of the cost budget (units of about 1 us): what any input may spend. The importer adds
+#: ``COST_PER_INPUT_BYTE`` for every byte of its input, and RTF decoding may use 3/4 of the sum: about 48 MB of
+#: decoded RTF for nothing plus 48 bytes per input byte (real mail needs less than 24).
+DEFAULT_COST_BUDGET = 32_000_000
+COST_PER_INPUT_BYTE = 32
 # Measured costs in units (Python 3.13): see the charges at their call sites.
-_COST_OPEN, _COST_ENTRY, _COST_STREAM, _COST_SECTOR = 200, 12, 8, 2
-_CRC_BYTES_PER_UNIT, _DECODED_BYTES_PER_UNIT, _RECORDS_PER_UNIT = 5, 2, 3
+_COST_ENTRY, _CRC_BYTES_PER_UNIT, _DECODED_BYTES_PER_UNIT = 12, 5, 2
 # Stream bytes one file may hand out: its streams do not share sectors (MS-CFB), so their sizes add up to less than the
 # file; the factor leaves room for a stream that is read twice.
 _READ_FACTOR, _READ_SLACK = 2, 64 * 1024
@@ -172,12 +177,11 @@ def _charge(meter: CostMeter, units: int) -> None:
 
 
 def _decompress_charged(data: bytes, cap: int, meter: CostMeter) -> bytes:
-    """:func:`_lzfu_decompress` paid from ``meter``: the CRC before it is computed (also a wrong one costs its time),
-    the output afterwards, bounded by what the meter can still pay."""
-    crc_units = len(data) // _CRC_BYTES_PER_UNIT
-    if crc_units > meter.decode_room:
+    """:func:`_lzfu_decompress` paid from ``meter``: the output, bounded by what the meter can still pay, and the CRC
+    only when it is work without a result (a wrong one, a broken container). A checksum that matches is linear work
+    on bytes the input really holds."""
+    if not meter.decode_room:
         raise MsgTooCostly(COST_REASON)
-    _charge(meter, crc_units)
     bound = min(cap, meter.decode_room * _DECODED_BYTES_PER_UNIT)
     try:
         out = _lzfu_decompress(data, bound)
@@ -186,6 +190,9 @@ def _decompress_charged(data: bytes, cap: int, meter: CostMeter) -> bytes:
         meter.charge(decoded // _DECODED_BYTES_PER_UNIT)
         if bound < cap:
             raise MsgTooCostly(COST_REASON) from e
+        raise
+    except Exception:
+        meter.charge(min(len(data) // _CRC_BYTES_PER_UNIT, meter.decode_room))
         raise
     meter.charge(len(out) // _DECODED_BYTES_PER_UNIT)
     return out
@@ -257,14 +264,12 @@ def _codec_for(codepage: int) -> str:
     return codepages.codec_for(codepage, fallback=_FALLBACK_CODEC)
 
 
-def _parse_props(stream: Optional[bytes], header: int, meter: Optional[CostMeter] = None) -> dict:
+def _parse_props(stream: Optional[bytes], header: int) -> dict:
     """{(tag_id, prop_type): 8 value bytes} of a ``__properties_version1.0`` stream (fixed-size values only
     are interpreted; variable-length ones live in their own ``__substg1.0_`` streams)."""
     props: dict = {}
     if not stream:
         return props
-    if meter is not None:
-        _charge(meter, min(len(stream) // 16, MAX_PROPS_RECORDS) // _RECORDS_PER_UNIT)
     for n, off in enumerate(range(header, len(stream) - 15, 16)):
         if n >= MAX_PROPS_RECORDS:
             break
@@ -287,7 +292,9 @@ class MsgAttachment:
         ole = owner._ole
         try:
             props = _parse_props(owner._stream_path(self._path + ["__properties_version1.0"],
-                                                    cap=MAX_ATTACHMENT_PROPS_BYTES), 8, owner._meter)
+                                                    cap=MAX_ATTACHMENT_PROPS_BYTES), 8)
+        except MsgTooCostly:
+            raise
         except MsgError:                              # truncated or oversized: props unknown, the data stream decides
             props = {}
         self._method = (_int32(props, 0x3705) or 0) & 7
@@ -315,12 +322,12 @@ class MsgAttachment:
             self.reason = "Anhang ohne Daten"
 
     @classmethod
-    def _unreadable(cls, owner: "MsgMessage", storage: str) -> "MsgAttachment":
+    def _unreadable(cls, owner: "MsgMessage", storage: str, reason: str = "Anhang nicht lesbar") -> "MsgAttachment":
         """Placeholder for an attachment storage whose properties cannot be read: never data, never embedded."""
         att = cls.__new__(cls)
         att._owner, att._path, att._method = owner, owner._prefix + [storage], 0
         att.long_name = att.short_name = att.display_name = att.content_id = att.mime_type = None
-        att.kind, att.reason, att.size = "unsupported", "Anhang nicht lesbar", 0
+        att.kind, att.reason, att.size = "unsupported", reason, 0
         return att
 
     @property
@@ -351,8 +358,7 @@ class MsgMessage:
         self._depth: int = 0 if parent is None else parent._depth + 1
         self._cache: Dict[str, Any] = {}
         header = 32 if parent is None else 24
-        self._props = _parse_props(self._stream_path(prefix + ["__properties_version1.0"], cap=MAX_PROPS_BYTES), header,
-                                   self._meter)
+        self._props = _parse_props(self._stream_path(prefix + ["__properties_version1.0"], cap=MAX_PROPS_BYTES), header)
         if not self._props and _entry(ole, prefix + ["__properties_version1.0"]) is None:
             raise MsgError("keine Nachrichten-Eigenschaften (kein Outlook-.msg)")
 
@@ -376,14 +382,10 @@ class MsgMessage:
             raise MsgTooLarge("Stream größer als erlaubt")
         if declared > ole._filesize:                  # only a looping or broken chain could deliver that much
             raise MsgError("Stream abgeschnitten")
-        ole.stream_bytes = getattr(ole, "stream_bytes", 0) + declared
-        if ole.stream_bytes > _READ_FACTOR * ole._filesize + _READ_SLACK:
+        total = getattr(ole, "stream_bytes", 0) + declared
+        if total > _READ_FACTOR * ole._filesize + _READ_SLACK:
             raise MsgTooCostly(SHARED_REASON)
-        if declared < ole.minisectorcutoff:
-            sectors = declared // ole.minisectorsize
-        else:
-            sectors = declared // ole.sectorsize * _COST_SECTOR
-        _charge(self._meter, _COST_STREAM + sectors)   # before reading, also if the read fails
+        ole.stream_bytes = total                      # a refused read costs the later, smaller ones nothing
         data = ole._open(entry.isectStart, declared).read()
         if len(data) != declared:                     # broken FAT chain: olefile returns the sectors it found
             raise MsgError("Stream abgeschnitten")
@@ -407,8 +409,9 @@ class MsgMessage:
             elif self._parent is not None:
                 value = self._parent.strings_unicode
             else:
-                value = any(e[-1].upper().endswith("001F") for e in self._ole.listdir(True, False)
-                            if e[:len(self._prefix)] == self._prefix)
+                storage = _entry(self._ole, self._prefix)      # own streams only: listdir builds every path
+                value = any(e.name.upper().endswith("001F") and e.entry_type == olefile.STGTY_STREAM
+                            for e in (storage.kids if storage is not None else ()))
             self._cache["unicode"] = value
         return self._cache["unicode"]
 
@@ -423,14 +426,14 @@ class MsgMessage:
             return _codec_for(cp)
         return self._parent._encoding if self._parent is not None else _FALLBACK_CODEC
 
-    def _string(self, tag: str, path: Optional[List[str]] = None, limit: Optional[int] = None) -> Optional[str]:
+    def _string(self, tag: str, path: Optional[List[str]] = None) -> Optional[str]:
         base = (self._prefix if path is None else path) + ["__substg1.0_" + tag]
         uni, ansi = (base[:-1] + [base[-1] + "001F"]), (base[:-1] + [base[-1] + "001E"])
         order = (uni, ansi) if self.strings_unicode else (ansi, uni)
         too_large = empty = False
         for p in order:                               # the other type is a fallback for sloppy writers
             try:
-                raw = self._stream_path(p, cap=self._body_cap() if limit is None else min(limit, self._body_cap()))
+                raw = self._stream_path(p, cap=self._body_cap())
             except MsgTooCostly:
                 raise
             except MsgTooLarge:                       # remember it: the other type may still be usable
@@ -448,12 +451,19 @@ class MsgMessage:
         return "" if empty else None                  # every candidate that exists is empty
 
     def _meta_string(self, tag: str, path: Optional[List[str]] = None) -> Optional[str]:
-        """A name-like string (subject, attachment names): ``None`` instead of :class:`MsgTooLarge`, so an
-        oversized name cannot make the whole message unreadable. Bodies keep using ``_string`` and its errors."""
+        """A name-like string (subject, attachment names), cut in the middle above ``MAX_NAME_BYTES`` characters.
+        ``None`` instead of :class:`MsgTooLarge`, so an oversized name cannot make the whole message unreadable
+        (:class:`MsgTooCostly` still surfaces: its reason has to reach the user). Bodies keep using ``_string``."""
         try:
-            return self._string(tag, path, limit=MAX_NAME_BYTES)
+            value = self._string(tag, path)
+        except MsgTooCostly:
+            raise
         except MsgTooLarge:
             return None
+        if value is not None and len(value) > MAX_NAME_BYTES:
+            half = MAX_NAME_BYTES // 2
+            value = value[:half] + value[-half:]
+        return value
 
     # -- content ------------------------------------------------------------------------------------------------------
     @property
@@ -492,11 +502,13 @@ class MsgMessage:
                     value = _decompress_charged(raw, self._body_cap(MAX_RTF_OUTPUT_BYTES), self._meter)
             except MsgTooLarge as e:
                 too_large = True
+                self._cache["lost"] = "zu groß"
                 if isinstance(e, MsgTooCostly):
-                    self._cache["rtf_costly"] = str(e)   # not the exception: its traceback would pin the data
+                    self._cache["rtf_costly"] = self._cache["lost"] = str(e)   # not the exception: it pins the data
                 decoded = e.decoded if isinstance(e, _RtfOverflow) else 0    # only a decoder that ran and hit the cap has decoded anything
             except Exception:                         # bad CRC / truncated container: body just absent
                 value = None
+                self._cache["lost"] = "RTF beschädigt"
             outcomes[key] = (value, too_large, decoded)
             if not too_large:
                 self._cache["rtf"] = value
@@ -542,14 +554,20 @@ class MsgMessage:
             except rtf_deencap.RtfTooComplex:
                 self._cache["deencap"] = None
                 self._cache["rtf_too_complex"] = True     # refused for its size, not "not encapsulated"
+                self._cache["lost"] = "RTF zu komplex"
             except Exception:
                 self._cache["deencap"] = None
+                self._cache["lost"] = "RTF beschädigt"
         return self._cache["deencap"]
 
     def rtf_too_complex(self) -> bool:
         """True when the RTF body was refused by the de-encapsulation's complexity cap (so ``main_body`` can only
         offer it raw). Meaningful after ``main_body``/``html_body``/``text_body`` ran."""
         return bool(self._cache.get("rtf_too_complex"))
+
+    def formatting_lost(self) -> Optional[str]:
+        """Why a formatted body (HTML or RTF) was left out, else ``None``. Meaningful after ``main_body``."""
+        return self._cache.get("lost")
 
     @property
     def text_body(self) -> Optional[str]:
@@ -573,6 +591,7 @@ class MsgMessage:
                 raise
             except MsgError:                          # truncated: treat as absent, fall back to text/RTF
                 html = None
+                self._cache["lost"] = "HTML beschädigt"
             rtf_too_large = False
             costly: Optional[str] = None
             if html is None:
@@ -630,6 +649,8 @@ class MsgMessage:
                         # Results are cached by name, not by cap: enforce the caller's cap on every return.
                         if cap is not None and len(found[1]) > cap:
                             raise MsgTooLarge("Stream größer als erlaubt")
+                        if too_large:
+                            self._cache.setdefault("lost", costly or "zu groß")
                         return found
                 except MsgTooLarge as e:
                     too_large = True
@@ -652,6 +673,8 @@ class MsgMessage:
                 continue
             try:
                 att = MsgAttachment(self, name)
+            except MsgTooCostly as e:
+                att = MsgAttachment._unreadable(self, name, str(e))
             except Exception:                         # one broken attachment must not take the whole message down
                 att = MsgAttachment._unreadable(self, name)
             yield att
@@ -664,7 +687,6 @@ def open_msg(data: bytes, meter: Optional[CostMeter] = None) -> MsgMessage:
         raise MsgError("MSG-Unterstützung nicht installiert (optionale Pakete olefile, compressed-rtf)")
     meter = CostMeter(DEFAULT_COST_BUDGET) if meter is None else meter
     _check_header(data)
-    _charge(meter, _COST_OPEN + len(data) // 4096)
     try:
         ole = _BoundedOle(io.BytesIO(data), meter)   # BytesIO: bytes < 1536 would be taken as a file NAME
     except MsgError:

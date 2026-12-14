@@ -137,10 +137,11 @@ _ARCHIVE_WORK_FACTOR = 4
 # ~51 MB). A decode the work budget cannot pay is refused as 'RTF zu komplex'.
 _RTF_WORK_PER_SPECIAL = 256
 _WORK_MSG = "Gesamtmenge entpackter Daten überschreitet das Limit"
-# Modelled CPU time (~1 us per unit) the .msg path of ONE import may spend (budget.CostMeter): a small crafted file can
-# otherwise repeat expensive reads and decodes for minutes. 8 million = a few seconds; RTF decoding gets 3/4 of it,
-# about 10 MB of decoded RTF per import.
+# Modelled CPU time (~1 us per unit) the .msg path of ONE import may spend (budget.CostMeter): a floor plus a share for
+# every byte of the input, so ordinary mail never reaches it while a small file that multiplies itself (archive ratio,
+# repeated RTF) is stopped. See msg_reader for the numbers.
 _MSG_COST_BUDGET = msg_reader.DEFAULT_COST_BUDGET
+_MSG_COST_PER_INPUT_BYTE = msg_reader.COST_PER_INPUT_BYTE
 
 # Cap for the RAW input container (read fully into memory before any guard runs):
 # factor x the byte cap, read lazily so a monkeypatched byte cap applies. Enforced at the
@@ -600,6 +601,8 @@ def extract_zip_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
 
     namer = _MemberNamer()
     data = _read_input(path_or_bytes, _budget is None)
+    if _budget is None:
+        budget.credit_input(len(data) * _MSG_COST_PER_INPUT_BYTE)
 
     declared = _declared_zip_entries(data)
     if declared is not None and declared > 10 * budget.max_members:
@@ -901,6 +904,8 @@ def extract_tar_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], conve
 
     namer = _MemberNamer()
     data = _read_input(path_or_bytes, _budget is None, lenient=True)
+    if _budget is None:
+        budget.credit_input(len(data) * _MSG_COST_PER_INPUT_BYTE)
 
     try:
         data, compressed, trailing = _inflate_tar_stream(data, budget)
@@ -1580,9 +1585,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
         """Work charge for decoding an RTF with ``specials`` tokens (~0.75 us each in pure Python); False when the
         work budget cannot pay it (the RTF is then 'zu komplex', nothing is charged)."""
         work = specials * _RTF_WORK_PER_SPECIAL
-        if work > budget.work_remaining or specials > budget.msg_meter.decode_room:
+        if work > budget.work_remaining:
             return False
-        budget.msg_meter.charge(specials)
         budget.take_work(work)
         return True
 
@@ -1641,11 +1645,13 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
         elif not out:
             _counted_stub(base_name)
 
+        # A body was imported without its formatting: say so (not counted, so it never pushes out an attachment).
+        lost = getattr(message, "formatting_lost", lambda: None)()
+        if body and lost and body[0] != ".rtf":
+            out.append(_not_importable(uniq(_safe_leaf_name(f"{base_name} (Formatierung)", "Mail")), reason=lost))
+
         # Anhänge
         for att in message.attachments():
-            if budget.msg_meter.exhausted:
-                out.append(_not_importable("Weitere Anhänge", reason=msg_reader.COST_REASON))
-                break
             if not budget.can_take_member():
                 out.append(_not_importable("Weitere Anhänge", reason="Limit überschritten"))
                 break
@@ -1710,6 +1716,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
     result = []
 
     data = _read_input(path_or_bytes, _budget is None)
+    if _budget is None:
+        budget.credit_input(len(data) * _MSG_COST_PER_INPUT_BYTE)
 
     # Routing: ein .msg ist ein CFB-Container — dessen Signatur entscheidet ZUERST.
     # Der Marker-Schnüffler allein leitete ein .msg fehl, sobald irgendwo in den

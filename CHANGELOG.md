@@ -16,14 +16,16 @@ Audit of 0.2.0 plus the ZIP name fix. The public API is unchanged.
 - TAR: member data is read in 64 KiB pieces. A sparse member with many segments kept the CPU busy for minutes (the stdlib joins one
   large read segment by segment, quadratically). A member whose read fails now counts against the work budget.
 - TAR: broken sparse maps and numbers are reported as `Ungültiges TAR-Archiv`.
-- MSG: name-like strings (subject, file and display names, content id, MIME tag) are read up to 8 KiB; a longer one counts as
-  absent. Property streams are capped at 256 KiB (message) and 64 KiB (attachment), formerly 4 MiB and 1 MiB.
-- MSG: CPU bombs closed (a file of a few hundred KB kept the import busy for minutes). Directory lookups are no longer linear. One
-  import-wide cost budget is charged for every file opened, directory entry, stream read, RTF checksum (also a wrong one) and decoded
-  RTF byte. One file may have 50 000 directory entries and hand out twice its size in stream bytes (shared sectors are refused), and
-  header fields that made `olefile` allocate without bound are checked first. Compressed and decoded RTF are capped at 8 MiB, formerly
-  32 MiB. New reasons: `Rechenaufwand zu hoch`, `zu viele Einträge im Verzeichnis`, `Datenbereiche mehrfach belegt` (**host-visible**).
-  The buffers of a `.msg` are released right after its import.
+- MSG: names longer than 8192 characters (subject, file and display names, content id, MIME tag) are cut in the middle. Property
+  streams are capped at 256 KiB (message) and 64 KiB (attachment), formerly 4 MiB and 1 MiB.
+- MSG: CPU bombs closed (a file of a few hundred KB kept the import busy for minutes). Directory lookups are no longer linear, one
+  file may have 100 000 directory entries and hand out twice its size in stream bytes (shared sectors are refused), and header fields
+  that made `olefile` allocate without bound are checked first. Directory entries, failed RTF checksums and decoded RTF are
+  charged to one cost budget per import that grows with the size of the input, so ordinary mail collections stay below it (see README). New
+  reasons: `Rechenaufwand zu hoch`, `zu viele Einträge im Verzeichnis`, `Datenbereiche mehrfach belegt` (**host-visible**). The
+  buffers of a `.msg` are released right after its import.
+- MSG: **(host-visible)** a body imported without its formatting (RTF or HTML skipped or damaged) now gets a second node
+  `<mail name> (Formatierung) – nicht importierbar (<reason>)`; formerly the plain text replaced it without a word.
 - ZIP: the entry count is also taken from the central directory itself, so a forged count no longer gets past the early check.
   The end-of-central-directory record is located the way `zipfile` does it, and every place a zip64 record may be read from is
   counted, so a signature inside an offset field or a decoy record cannot hide the directory from that check.

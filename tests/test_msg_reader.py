@@ -181,7 +181,8 @@ def test_a_corrupt_rtf_container_falls_back_to_the_plain_text():
     bad = bytearray(lzfu_compressed(rb"{\rtf1\ansi{\fonttbl{\f0 A;}}x}"))
     bad[-3] ^= 0xFF                                                # CRC no longer matches
     shape, handed = run(msg("R", "plain", rtf=bytes(bad)))
-    assert shape == [("R.html", None)] and b"plain" in handed[0][1]
+    assert shape == [("R.html", None), ("R (Formatierung) – nicht importierbar (RTF beschädigt)", [])]
+    assert b"plain" in handed[0][1]
 
 
 def test_a_corrupt_rtf_container_without_plain_text_is_not_importable():
