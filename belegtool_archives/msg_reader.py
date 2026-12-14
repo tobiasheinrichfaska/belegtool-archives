@@ -12,6 +12,11 @@ Robustness: every failure of the container surfaces as :class:`MsgError` (a ``Va
 on file-controlled data without a bound (olefile detects FAT/directory cycles itself), stream sizes are read
 from the directory and checked BEFORE a stream is loaded, and compressed RTF is bounded on both sides: its input
 by ``MAX_RTF_BYTES`` and its decoded output by ``MAX_RTF_OUTPUT_BYTES``, which is checked while decoding.
+
+CPU bound: olefile's linear directory lookup is not used, the header fields that size olefile's allocations are
+checked before it parses, the number of directory entries is capped, the stream bytes of one file are limited to a
+small multiple of its size (streams must not share sectors), and every open, directory entry, stream read, property
+record, CRC and decoded byte is charged to one :class:`~.budget.CostMeter` (shared by the whole import).
 """
 import datetime as _dt
 import html as _html
@@ -30,6 +35,7 @@ except ImportError:  # pragma: no cover - exercised by test_msg_optional
     AVAILABLE = False
 
 from . import codepages, rtf_deencap
+from .budget import CostMeter
 
 #: Largest single stream the reader loads without being told otherwise (bodies; the importer passes the
 #: remaining byte budget for attachments).
@@ -44,9 +50,24 @@ MAX_ATTACHMENT_PROPS_BYTES = 64 * 1024
 #: Most property records read from one message stream; further records are ignored.
 MAX_PROPS_RECORDS = 100_000
 #: Largest compressed RTF stream (PidTagRtfCompressed) that is read: the input side of the RTF guard.
-MAX_RTF_BYTES = 32 * 1024 * 1024
+MAX_RTF_BYTES = 8 * 1024 * 1024
 #: Largest decompressed RTF. Enforced WHILE decoding, so a lying ``raw_size`` header cannot bypass it.
-MAX_RTF_OUTPUT_BYTES = 32 * 1024 * 1024
+MAX_RTF_OUTPUT_BYTES = 8 * 1024 * 1024
+#: Largest number of directory entries (storages and streams) of one .msg file. A message has ~100, an attachment
+#: ~15 more: 500 attachments stay below 10 000.
+MAX_DIR_ENTRIES = 50_000
+#: CostMeter limit of a reader used without one (units of about 1 us); the importer passes its own.
+DEFAULT_COST_BUDGET = 8_000_000
+# Measured costs in units (Python 3.13): see the charges at their call sites.
+_COST_OPEN, _COST_ENTRY, _COST_STREAM, _COST_SECTOR = 200, 12, 8, 2
+_CRC_BYTES_PER_UNIT, _DECODED_BYTES_PER_UNIT, _RECORDS_PER_UNIT = 5, 2, 3
+# Stream bytes one file may hand out: its streams do not share sectors (MS-CFB), so their sizes add up to less than the
+# file; the factor leaves room for a stream that is read twice.
+_READ_FACTOR, _READ_SLACK = 2, 64 * 1024
+
+COST_REASON = "Rechenaufwand zu hoch"
+ENTRIES_REASON = "zu viele Einträge im Verzeichnis"
+SHARED_REASON = "Datenbereiche mehrfach belegt"
 
 _UNSENT = 0x8                      # PidTagMessageFlags MSGFLAG_UNSENT
 _STORE_UNICODE_OK = 0x00040000     # PidTagStoreSupportMask
@@ -61,6 +82,11 @@ class MsgError(ValueError):
 
 class MsgTooLarge(MsgError):
     """A stream is larger than the caller allows."""
+
+
+class MsgTooCostly(MsgTooLarge):
+    """Refused for the CPU time it would take (cost budget, directory entries, shared sectors); the message is the
+    visible reason."""
 
 
 class _RtfOverflow(MsgTooLarge):
@@ -140,6 +166,89 @@ def _lzfu_decompress(data: bytes, cap: int) -> bytes:
     return bytes(out)
 
 
+def _charge(meter: CostMeter, units: int) -> None:
+    if not meter.charge(units):
+        raise MsgTooCostly(COST_REASON)
+
+
+def _decompress_charged(data: bytes, cap: int, meter: CostMeter) -> bytes:
+    """:func:`_lzfu_decompress` paid from ``meter``: the CRC before it is computed (also a wrong one costs its time),
+    the output afterwards, bounded by what the meter can still pay."""
+    crc_units = len(data) // _CRC_BYTES_PER_UNIT
+    if crc_units > meter.decode_room:
+        raise MsgTooCostly(COST_REASON)
+    _charge(meter, crc_units)
+    bound = min(cap, meter.decode_room * _DECODED_BYTES_PER_UNIT)
+    try:
+        out = _lzfu_decompress(data, bound)
+    except MsgTooLarge as e:
+        decoded = e.decoded if isinstance(e, _RtfOverflow) else 0
+        meter.charge(decoded // _DECODED_BYTES_PER_UNIT)
+        if bound < cap:
+            raise MsgTooCostly(COST_REASON) from e
+        raise
+    meter.charge(len(out) // _DECODED_BYTES_PER_UNIT)
+    return out
+
+
+_SECTOR_SHIFTS, _MINI_SECTOR_SHIFT = (9, 12), 6
+
+
+def _check_header(data: bytes) -> None:
+    """Refuse header fields olefile trusts when it sizes its tables (it only records them as defects): sector sizes,
+    and FAT/MiniFAT sector counts far beyond what the file can hold."""
+    if len(data) < 512:
+        raise MsgError("kein OLE-Container")
+    shift, mini_shift = struct.unpack_from("<HH", data, 30)
+    if shift not in _SECTOR_SHIFTS or mini_shift != _MINI_SECTOR_SHIFT:
+        raise MsgError("ungültige Sektorgröße")
+    sectors = len(data) >> shift
+    fat_sectors, = struct.unpack_from("<I", data, 44)
+    mini_fat_sectors, = struct.unpack_from("<I", data, 64)
+    if fat_sectors > max(109, 2 * (sectors // ((1 << shift) // 4) + 1)) or mini_fat_sectors > sectors:
+        raise MsgError("ungültige Größenangaben im Kopf")
+
+
+if olefile is not None:
+    class _BoundedOle(olefile.OleFileIO):
+        """olefile with a capped, charged directory and without its quadratic duplicate list."""
+
+        def __init__(self, fp, meter: CostMeter):
+            self._meter, self._entries = meter, 0
+            self._minifat_error: Optional[Exception] = None
+            self.stream_bytes = 0                      # declared sizes of all streams read from this file
+            super().__init__(fp)
+
+        def _load_direntry(self, sid):
+            self._entries += 1
+            if self._entries > MAX_DIR_ENTRIES:
+                raise MsgTooCostly(ENTRIES_REASON)
+            _charge(self._meter, _COST_ENTRY)
+            return super()._load_direntry(sid)
+
+        def _check_duplicate_stream(self, first_sect, minifat=False):
+            """olefile only records "referenced twice" (not fatal), in a list it searches for every stream."""
+
+        def loadminifat(self):
+            if self._minifat_error is not None:        # a broken MiniFAT is read once, not once per stream
+                raise MsgError("Stream abgeschnitten")
+            try:
+                super().loadminifat()
+            except Exception as e:
+                self._minifat_error = e
+                raise
+
+
+def _entry(ole, path: List[str]):
+    """Directory entry at ``path`` or ``None``; one dictionary lookup per level (olefile's own search is linear)."""
+    node = ole.root
+    for name in path:
+        node = node.kids_dict.get(name.lower())
+        if node is None:
+            return None
+    return node
+
+
 _FALLBACK_CODEC = "cp1252"   # Outlook writes ANSI strings as Windows-1252 (0x80-0x9F are printable, not C1 controls)
 
 
@@ -148,12 +257,14 @@ def _codec_for(codepage: int) -> str:
     return codepages.codec_for(codepage, fallback=_FALLBACK_CODEC)
 
 
-def _parse_props(stream: Optional[bytes], header: int) -> dict:
+def _parse_props(stream: Optional[bytes], header: int, meter: Optional[CostMeter] = None) -> dict:
     """{(tag_id, prop_type): 8 value bytes} of a ``__properties_version1.0`` stream (fixed-size values only
     are interpreted; variable-length ones live in their own ``__substg1.0_`` streams)."""
     props: dict = {}
     if not stream:
         return props
+    if meter is not None:
+        _charge(meter, min(len(stream) // 16, MAX_PROPS_RECORDS) // _RECORDS_PER_UNIT)
     for n, off in enumerate(range(header, len(stream) - 15, 16)):
         if n >= MAX_PROPS_RECORDS:
             break
@@ -176,7 +287,7 @@ class MsgAttachment:
         ole = owner._ole
         try:
             props = _parse_props(owner._stream_path(self._path + ["__properties_version1.0"],
-                                                    cap=MAX_ATTACHMENT_PROPS_BYTES), 8)
+                                                    cap=MAX_ATTACHMENT_PROPS_BYTES), 8, owner._meter)
         except MsgError:                              # truncated or oversized: props unknown, the data stream decides
             props = {}
         self._method = (_int32(props, 0x3705) or 0) & 7
@@ -188,10 +299,11 @@ class MsgAttachment:
         data_path = self._path + ["__substg1.0_37010102"]
         emb_path = self._path + ["__substg1.0_3701000D"]
         self.kind, self.reason, self.size = "unsupported", "", 0
-        if ole.exists(data_path) and ole.get_type(data_path) == olefile.STGTY_STREAM:
-            self.kind, self.size = "data", ole.get_size(data_path)   # a storage of that name is no data (no size)
-        elif ole.exists(emb_path) and ole.get_type(emb_path) == olefile.STGTY_STORAGE:
-            if self._method == 5 or ole.exists(emb_path + ["__properties_version1.0"]):
+        stored, embedded = _entry(ole, data_path), _entry(ole, emb_path)
+        if stored is not None and stored.entry_type == olefile.STGTY_STREAM:
+            self.kind, self.size = "data", stored.size   # a storage of that name is no data (no size)
+        elif embedded is not None and embedded.entry_type == olefile.STGTY_STORAGE:
+            if self._method == 5 or _entry(ole, emb_path + ["__properties_version1.0"]) is not None:
                 self.kind = "embedded"
             else:
                 self.reason = "benutzerdefinierter Anhang nicht unterstützt"
@@ -228,26 +340,51 @@ class MsgAttachment:
 class MsgMessage:
     """A message: the root of a .msg file or an embedded message (sub-storage)."""
 
-    def __init__(self, ole, prefix: List[str], parent: Optional["MsgMessage"] = None):
+    def __init__(self, ole, prefix: List[str], parent: Optional["MsgMessage"] = None,
+                 meter: Optional[CostMeter] = None):
         self._ole = ole
+        if meter is None:
+            meter = parent._meter if parent is not None else CostMeter(DEFAULT_COST_BUDGET)
+        self._meter: CostMeter = meter
         self._prefix = prefix
         self._parent = parent
         self._depth: int = 0 if parent is None else parent._depth + 1
         self._cache: Dict[str, Any] = {}
         header = 32 if parent is None else 24
-        self._props = _parse_props(self._stream_path(prefix + ["__properties_version1.0"], cap=MAX_PROPS_BYTES), header)
-        if not self._props and not ole.exists(prefix + ["__properties_version1.0"]):
+        self._props = _parse_props(self._stream_path(prefix + ["__properties_version1.0"], cap=MAX_PROPS_BYTES), header,
+                                   self._meter)
+        if not self._props and _entry(ole, prefix + ["__properties_version1.0"]) is None:
             raise MsgError("keine Nachrichten-Eigenschaften (kein Outlook-.msg)")
+
+    def close(self) -> None:
+        """Free the file buffers now: olefile's directory entries point back at it, so without this every .msg of a
+        container stays in memory until the garbage collector finds the cycle. Call on the top-level message only."""
+        ole = self._ole
+        for buffer in (ole.fp, ole.ministream, ole.directory_fp):
+            if buffer is not None:
+                buffer.close()
+        ole.ministream = ole.directory_fp = ole.direntries = ole.root = None
 
     # -- low level ---------------------------------------------------------------------------------------------------
     def _stream_path(self, path: List[str], cap: Optional[int]) -> Optional[bytes]:
         ole = self._ole
-        if not ole.exists(path) or ole.get_type(path) != olefile.STGTY_STREAM:
+        entry = _entry(ole, path)
+        if entry is None or entry.entry_type != olefile.STGTY_STREAM:
             return None
-        declared = ole.get_size(path)
+        declared = entry.size
         if cap is not None and declared > cap:
             raise MsgTooLarge("Stream größer als erlaubt")
-        data = ole.openstream(path).read()
+        if declared > ole._filesize:                  # only a looping or broken chain could deliver that much
+            raise MsgError("Stream abgeschnitten")
+        ole.stream_bytes = getattr(ole, "stream_bytes", 0) + declared
+        if ole.stream_bytes > _READ_FACTOR * ole._filesize + _READ_SLACK:
+            raise MsgTooCostly(SHARED_REASON)
+        if declared < ole.minisectorcutoff:
+            sectors = declared // ole.minisectorsize
+        else:
+            sectors = declared // ole.sectorsize * _COST_SECTOR
+        _charge(self._meter, _COST_STREAM + sectors)   # before reading, also if the read fails
+        data = ole._open(entry.isectStart, declared).read()
         if len(data) != declared:                     # broken FAT chain: olefile returns the sectors it found
             raise MsgError("Stream abgeschnitten")
         return data
@@ -294,6 +431,8 @@ class MsgMessage:
         for p in order:                               # the other type is a fallback for sloppy writers
             try:
                 raw = self._stream_path(p, cap=self._body_cap() if limit is None else min(limit, self._body_cap()))
+            except MsgTooCostly:
+                raise
             except MsgTooLarge:                       # remember it: the other type may still be usable
                 too_large = True
                 continue
@@ -350,9 +489,11 @@ class MsgMessage:
             try:
                 raw = self._stream("__substg1.0_10090102", cap=self._body_cap(MAX_RTF_BYTES))
                 if raw:
-                    value = _lzfu_decompress(raw, self._body_cap(MAX_RTF_OUTPUT_BYTES))
+                    value = _decompress_charged(raw, self._body_cap(MAX_RTF_OUTPUT_BYTES), self._meter)
             except MsgTooLarge as e:
                 too_large = True
+                if isinstance(e, MsgTooCostly):
+                    self._cache["rtf_costly"] = str(e)   # not the exception: its traceback would pin the data
                 decoded = e.decoded if isinstance(e, _RtfOverflow) else 0    # only a decoder that ran and hit the cap has decoded anything
             except Exception:                         # bad CRC / truncated container: body just absent
                 value = None
@@ -363,6 +504,9 @@ class MsgMessage:
         if too_large:
             if decoded:
                 self._cache["rtf_overflow"] = decoded
+            costly = self._cache.get("rtf_costly")
+            if costly is not None:
+                raise MsgTooCostly(costly)
             raise MsgTooLarge("RTF größer als erlaubt")
         return value
 
@@ -430,10 +574,12 @@ class MsgMessage:
             except MsgError:                          # truncated: treat as absent, fall back to text/RTF
                 html = None
             rtf_too_large = False
+            costly: Optional[str] = None
             if html is None:
                 try:
                     d = self._deencapsulated
-                except MsgTooLarge:
+                except MsgTooLarge as e:
+                    costly = str(e) if isinstance(e, MsgTooCostly) else None
                     ov = self._cache.get("_cap")
                     if ov is not None and ov < MAX_RTF_OUTPUT_BYTES:
                         raise                         # the caller's budget binds: report it (text wins in main_body)
@@ -444,10 +590,11 @@ class MsgMessage:
             if not html:
                 try:
                     text = self.text_body
-                except MsgTooLarge:
+                except MsgTooLarge as e:
                     rtf_too_large = True
+                    costly = str(e) if isinstance(e, MsgTooCostly) else costly
             if not html and not text and rtf_too_large:
-                raise MsgTooLarge("RTF größer als erlaubt")
+                raise MsgTooCostly(costly) if costly else MsgTooLarge("RTF größer als erlaubt")
             if not html and text:
                 escaped = _html.escape(text).replace("\r", "").replace("\n", "<br />")
                 html = f"<html><body>{escaped}</body></html>".encode("ascii", "xmlcharrefreplace")
@@ -465,6 +612,7 @@ class MsgMessage:
         exceeding it raises :class:`MsgTooLarge` before the stream is loaded."""
         self._cache["_cap"] = cap
         too_large = False
+        costly: Optional[str] = None
         try:
             # Each candidate on its own: an oversized one must not hide a smaller usable one.
             for kind in ("html", "text", "rtf"):
@@ -483,8 +631,11 @@ class MsgMessage:
                         if cap is not None and len(found[1]) > cap:
                             raise MsgTooLarge("Stream größer als erlaubt")
                         return found
-                except MsgTooLarge:
+                except MsgTooLarge as e:
                     too_large = True
+                    costly = str(e) if isinstance(e, MsgTooCostly) else costly
+            if costly is not None:
+                raise MsgTooCostly(costly)
             if too_large:
                 raise MsgTooLarge("Stream größer als erlaubt")
             return None
@@ -494,15 +645,11 @@ class MsgMessage:
     def attachments(self) -> Iterator[MsgAttachment]:
         """Attachments in directory order, created lazily (a hostile file with thousands of them costs only
         what the caller consumes). An attachment storage that cannot be read is yielded as ``unsupported``."""
-        seen = set()
-        n = len(self._prefix)
-        for entry in self._ole.listdir(False, True):
-            if len(entry) <= n or entry[:n] != self._prefix:
+        storage = _entry(self._ole, self._prefix)      # only this message's children, not the whole directory
+        for entry in storage.kids if storage is not None else ():
+            name = entry.name
+            if entry.entry_type != olefile.STGTY_STORAGE or not name.startswith("__attach"):
                 continue
-            name = entry[n]
-            if not name.startswith("__attach") or name in seen:
-                continue
-            seen.add(name)
             try:
                 att = MsgAttachment(self, name)
             except Exception:                         # one broken attachment must not take the whole message down
@@ -510,16 +657,24 @@ class MsgMessage:
             yield att
 
 
-def open_msg(data: bytes) -> MsgMessage:
-    """Parse ``data`` as an Outlook .msg. Raises :class:`MsgError` for anything that is not a readable one."""
+def open_msg(data: bytes, meter: Optional[CostMeter] = None) -> MsgMessage:
+    """Parse ``data`` as an Outlook .msg. Raises :class:`MsgError` for anything that is not a readable one and
+    :class:`MsgTooCostly` when ``meter`` (the import's cost budget; one of its own by default) refuses it."""
     if not AVAILABLE:
         raise MsgError("MSG-Unterstützung nicht installiert (optionale Pakete olefile, compressed-rtf)")
+    meter = CostMeter(DEFAULT_COST_BUDGET) if meter is None else meter
+    _check_header(data)
+    _charge(meter, _COST_OPEN + len(data) // 4096)
     try:
-        ole = olefile.OleFileIO(io.BytesIO(data))   # BytesIO: bytes < 1536 would be taken as a file NAME
+        ole = _BoundedOle(io.BytesIO(data), meter)   # BytesIO: bytes < 1536 would be taken as a file NAME
+    except MsgError:
+        raise
     except Exception as e:
         raise MsgError(str(e) or "kein OLE-Container") from e
     try:
-        return MsgMessage(ole, [])
+        if ole.root.size > len(data):              # the mini stream lies inside the file; olefile loads it whole
+            raise MsgError("ungültiger Mini-Datenstrom")
+        return MsgMessage(ole, [], meter=meter)
     except MsgError:
         ole.close()
         raise

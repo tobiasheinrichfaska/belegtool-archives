@@ -22,6 +22,11 @@ Counters
              the WHOLE import, limit ``archives._TAR_MAX_EXT_HEADER_TOTAL`` (never refunded; counted by ``tar_guard``)
 ``tar_records`` PAX records and sparse segments kept on TAR members, WHOLE import, limit
              ``archives._TAR_MAX_RECORDS_TOTAL`` (never refunded)
+``msg_meter``  modelled CPU time (about 1 us per unit) of the ``.msg`` path for the WHOLE import
+             (:class:`CostMeter`, limit ``max_msg_cost``, never refunded), charged by ``msg_reader``: every container
+             opened and every directory entry loaded, every stream read (also a repeated read, also a stream that is
+             then rejected), property records, the CRC and the decoding of compressed RTF, and the specials of an RTF
+             de-encapsulation
 
 CHARGING RULES (as implemented in ``archives.py``)
 --------------------------------------------------
@@ -139,6 +144,28 @@ def _fmt_size(n: int) -> str:
     return f"{n} Bytes"
 
 
+class CostMeter:
+    """One monotone budget of modelled CPU time. :meth:`charge` is asked BEFORE (or, for decoder output, right after a
+    bounded) piece of work; once it refuses, the meter is exhausted and refuses everything further. Optional work with
+    a fallback (decoding an RTF) asks :attr:`decode_room` first and leaves a quarter of the budget to the plain reads."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.spent = 0
+        self.exhausted = False
+
+    def charge(self, units: int) -> bool:
+        if self.exhausted or units > self.limit - self.spent:
+            self.spent, self.exhausted = self.limit, True
+            return False
+        self.spent += max(0, units)
+        return True
+
+    @property
+    def decode_room(self) -> int:
+        return 0 if self.exhausted else max(0, self.limit - self.limit // 4 - self.spent)
+
+
 class _Budget:
     """Bomb budget shared across every nesting level of one import.
 
@@ -152,7 +179,7 @@ class _Budget:
 
     def __init__(self, max_bytes: int, max_members: int, max_depth: int,
                  convert_member: Optional[ConvertMember] = None, *, max_work: int, max_parse_cost: int = 0,
-                 max_lines: int = 1 << 62):
+                 max_lines: int = 1 << 62, max_msg_cost: int = 1 << 62):
         self.convert_member = convert_member
         self.max_bytes = max_bytes
         self.max_members = max_members
@@ -167,6 +194,7 @@ class _Budget:
         self.lines = 0  # lines of all mail parses of the import, never refunded
         self.tar_header_bytes = 0  # TAR header data of all tars of the import, never refunded
         self.tar_records = 0  # PAX records + sparse segments of all TAR members of the import, never refunded
+        self.msg_meter = CostMeter(max_msg_cost)  # caller passes archives._MSG_COST_BUDGET, read at call time
 
     @property
     def bytes_remaining(self) -> int:

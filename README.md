@@ -208,6 +208,10 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
   then plain text turned into minimal HTML, then the raw RTF as `.rtf`. An ordinary, non-encapsulated RTF is not converted.
 - MSG: if the HTML or RTF body is too large for the remaining budget, the plain text is used instead. The same holds for an
   encapsulated RTF with more than 2 000 000 braces and control words (decoding costs about 1 microsecond each): it is not unwrapped. Every RTF decode is also charged to the work budget with 256 work bytes per special (1.9 M specials = ~486 MB of the 2000 MB cap: about 4 such messages per import); a decode the budget cannot pay is refused like the cap (`RTF zu komplex`).
+- MSG: all `.msg` work of one import (opening, directory entries, stream reads, RTF checksum and decoding) is charged to one cost budget,
+  because a small crafted file can otherwise repeat the same expensive work for minutes. An RTF the budget cannot pay is skipped and the
+  plain text is used; a mail with no other body, and everything after the budget is used up, becomes a stub `Rechenaufwand zu hoch`.
+  The budget is shared by the whole import, so early mails can use it up for later ones.
 
 **EML limits:** the first three are checked on the raw bytes before the MIME tree is built, the guarded header factory below while it is built. A mail that exceeds one of them fails as a whole: a
 top-level `.eml` raises `ValueError`, and a nested one becomes a stub carrying that message.
@@ -327,7 +331,10 @@ with a huge attached original (150 000 empty lines) is accepted. The encoded-wor
 | Path segments per member (folders + file name) / folder depth per import | 24 (23 folders) / 120 |
 | Length of one leaf name | 150 characters |
 | MSG: body stream read | 64 MB |
-| MSG: compressed RTF read / decoded RTF | 32 MB / 32 MB |
+| MSG: compressed RTF read / decoded RTF | 8 MB / 8 MB |
+| MSG: directory entries (storages and streams) of one file | 50 000 (more: refused, `zu viele Einträge im Verzeichnis`) |
+| MSG: stream bytes read from one file | twice its size + 64 KB (more: `Datenbereiche mehrfach belegt`) |
+| MSG: processing cost of one import (model microseconds) | 8 000 000 (more: `Rechenaufwand zu hoch`); RTF decoding gets 3/4, about 10 MB of decoded RTF |
 | MSG: properties of a message / of one attachment | 256 KB / 64 KB |
 | MSG: one name-like string (subject, file or display name, content id, MIME tag) | 8 KB (longer: treated as absent) |
 | TAR: header data of one member (PAX, GNU long names, sparse maps) / of all members of one import | 256 KB / 16 MB |
@@ -352,7 +359,8 @@ Declared sizes (ZIP, TAR) are only a cheap pre-check. The bytes that actually de
 `ValueError` texts a host can see from the `extract_*` functions (German; nested containers never raise, they become stubs carrying the text):
 
 - `Ungültiges ZIP-Archiv`, `Ungültiges TAR-Archiv`, `Ungültiges TAR-Archiv (zu viele Datenströme)`,
-  `Ungültiges TAR-Archiv (unvollständig komprimiert)`, `Ungültige MSG-Datei`.
+  `Ungültiges TAR-Archiv (unvollständig komprimiert)`, `Ungültige MSG-Datei`,
+  `MSG-Datei: Rechenaufwand zu hoch`, `MSG-Datei: zu viele Einträge im Verzeichnis`.
 - `ZIP-Archiv enthält zu viele Einträge (<n> > 500).` and `TAR-Archiv enthält zu viele Einträge (> 500).` (a flat top-level archive with more than
   500 entries is refused; the declared entry count is checked first against 10 times the limit).
 - `ZIP-Archiv würde unkomprimiert <size> belegen (Limit: ...)`, `TAR-Archiv würde unkomprimiert ...`, `... überschreitet beim Entpacken das Limit von ...`

@@ -137,6 +137,10 @@ _ARCHIVE_WORK_FACTOR = 4
 # ~51 MB). A decode the work budget cannot pay is refused as 'RTF zu komplex'.
 _RTF_WORK_PER_SPECIAL = 256
 _WORK_MSG = "Gesamtmenge entpackter Daten überschreitet das Limit"
+# Modelled CPU time (~1 us per unit) the .msg path of ONE import may spend (budget.CostMeter): a small crafted file can
+# otherwise repeat expensive reads and decodes for minutes. 8 million = a few seconds; RTF decoding gets 3/4 of it,
+# about 10 MB of decoded RTF per import.
+_MSG_COST_BUDGET = msg_reader.DEFAULT_COST_BUDGET
 
 # Cap for the RAW input container (read fully into memory before any guard runs):
 # factor x the byte cap, read lazily so a monkeypatched byte cap applies. Enforced at the
@@ -318,7 +322,7 @@ def _new_budget(convert_member: Optional[ConvertMember] = None) -> "_Budget":
     # Read the module constants at call time so monkeypatched caps take effect.
     return _Budget(_ARCHIVE_MAX_UNCOMPRESSED_BYTES, _ARCHIVE_MAX_MEMBERS, _ARCHIVE_MAX_DEPTH,
                    convert_member, max_work=_ARCHIVE_WORK_FACTOR * _ARCHIVE_MAX_UNCOMPRESSED_BYTES,
-                   max_parse_cost=_EML_COST_BUDGET, max_lines=_EML_MAX_LINES_TOTAL)
+                   max_parse_cost=_EML_COST_BUDGET, max_lines=_EML_MAX_LINES_TOTAL, max_msg_cost=_MSG_COST_BUDGET)
 
 
 def _budget_for(budget: Optional["_Budget"], convert_member: Optional[ConvertMember]) -> "_Budget":
@@ -1576,8 +1580,9 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
         """Work charge for decoding an RTF with ``specials`` tokens (~0.75 us each in pure Python); False when the
         work budget cannot pay it (the RTF is then 'zu komplex', nothing is charged)."""
         work = specials * _RTF_WORK_PER_SPECIAL
-        if work > budget.work_remaining:
+        if work > budget.work_remaining or specials > budget.msg_meter.decode_room:
             return False
+        budget.msg_meter.charge(specials)
         budget.take_work(work)
         return True
 
@@ -1602,6 +1607,9 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
             pass
         try:
             body = message.main_body(cap=room)
+        except msg_reader.MsgTooCostly as e:      # refused BEFORE the work: nothing to charge to the work budget
+            body = None
+            _counted_stub(base_name, str(e))
         except msg_reader.MsgTooLarge:
             body = None
             # The failed read did decode up to the cap: charge that (bounded by the remaining work),
@@ -1635,6 +1643,9 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
 
         # Anhänge
         for att in message.attachments():
+            if budget.msg_meter.exhausted:
+                out.append(_not_importable("Weitere Anhänge", reason=msg_reader.COST_REASON))
+                break
             if not budget.can_take_member():
                 out.append(_not_importable("Weitere Anhänge", reason="Limit überschritten"))
                 break
@@ -1678,6 +1689,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                                                           len(data_att)))
                 else:
                     out.append(_not_importable(fname, reason="leer"))
+            except msg_reader.MsgTooCostly as e:
+                out.append(_not_importable(fname, reason=str(e)))
             except Exception as e:
                 logger.warning("MSG-Anhang konnte nicht gelesen werden (%s)", type(e).__name__)
                 out.append(_not_importable(fname if fname else "Anhang", reason="nicht lesbar"))
@@ -1963,8 +1976,14 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
     # .msg
     else:
         try:
-            message = msg_reader.open_msg(data)
-            result.extend(_msg_children(message, _depth, _folder_depth))
+            message = msg_reader.open_msg(data, meter=budget.msg_meter)
+            try:
+                result.extend(_msg_children(message, _depth, _folder_depth))
+            finally:
+                getattr(message, "close", lambda: None)()
+        except msg_reader.MsgTooCostly as e:       # the reason reaches the user (a stub when nested)
+            logger.warning("MSG-Datei abgelehnt (%s)", type(e).__name__)
+            raise ValueError(f"MSG-Datei: {e}") from e
         except Exception as e:
             # Ursache mitgeben (Log + __cause__) — "Ungültige MSG-Datei" allein ließ
             # den eigentlichen Fehler (defekter CFB, Reader-Bug) unsichtbar.

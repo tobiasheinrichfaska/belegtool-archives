@@ -83,7 +83,7 @@ def _stub_msg(monkeypatch):
         def attachments(self):
             return []
 
-    monkeypatch.setattr(archives.msg_reader, "open_msg", lambda data: M())
+    monkeypatch.setattr(archives.msg_reader, "open_msg", lambda data, meter=None: M())
 
 
 @pytest.mark.parametrize("fmt", ["zip", "tar", "eml", "msg"])
@@ -263,7 +263,7 @@ def _fake_msg(monkeypatch, subject, atts):
         def attachments(self):
             return self._items
 
-    monkeypatch.setattr(archives.msg_reader, "open_msg", lambda data: M(subject, atts(A, M)))
+    monkeypatch.setattr(archives.msg_reader, "open_msg", lambda data, meter=None: M(subject, atts(A, M)))
 
 
 def test_msg_names_sanitized_and_case_insensitive_dedup(monkeypatch):
