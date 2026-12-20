@@ -202,8 +202,14 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
 
 **Mail bodies:**
 
-- EML: the body is chosen by MIME type in the order HTML, plain text, RTF. The body text is decoded with the declared charset, strictly;
+- EML: the body is chosen by MIME type in the order HTML, plain text, RTF; a text part with a file name (`inline; filename=r.html`) is a
+  file, not the body, as long as the mail has another text part (a mail whose only text is named keeps it as its body). The body text is decoded with the declared charset, strictly;
   if that fails it is tried as UTF-8, then as Windows-1252 with replacement characters.
+- EML: only the `multipart/alternative` group that holds the body is "renderings of the body". Another such group (a second message
+  text after an attachment) is one text part, its preferred rendering (HTML, plain, RTF), under the rules for nameless text parts above.
+- EML: tolerated input: a UTF-8 byte-order mark in front of the mail; a quoted transfer-encoding token (`"base64"`); a Content-Type that
+  says multipart but cannot be read as one (`multipart / mixed`, `multipart; boundary=...`, `;` `,` `:` in front), which then goes
+  through the boundary recovery below; an attached mail (`message/rfc822`) sent quoted-printable, which is decoded like a base64 one.
 - MSG: the body is chosen in the order HTML (0x1013, bytes as stored), then HTML unwrapped from an encapsulated RTF (`\fromhtml1`),
   then plain text turned into minimal HTML, then the raw RTF as `.rtf`. An ordinary, non-encapsulated RTF is not converted.
 - MSG: if the HTML or RTF body is too large for the remaining budget, the plain text is used instead. The same holds for an
@@ -273,7 +279,8 @@ header factory that charges each fetch and refuses a value **before** the standa
   factory; `MIME-Version`, `Message-ID`, `Content-Language`, `Content-Location` are never fetched (a future access must be charged; a test pins the set);
 - every other field (`To:`, `Cc:`, `References:`, `X-`) only has the 1 MiB size limit above. Re-serialized messages (an embedded `message/rfc822`, a
   part re-parsed by boundary recovery) are written with the header lines **as stored** (no re-folding): the standard library's default would run
-  every header line over 78 characters through the structured parser (a 1 MiB unfolded `To:` = 29 s). Only the line separator is normalised.
+  every header line over 78 characters through the structured parser (a 1 MiB unfolded `To:` = 29 s). Only the line separator of the header
+  and boundary lines is normalised; payload bytes (a `binary` attachment with lone CR or CRLF in it) are written exactly as they were read.
 
 A header line that nobody reads is never parsed and is not counted. A violation raises the same `ValueError` as the pre-scan limits (top-level `.eml`)
 or becomes the stub's reason (nested `.eml`); the texts are in [Error messages](#error-messages). The cost is charged to ONE budget per import (see the charging table in `budget.py`): 500 nested garbage mails cannot cost 500 times 9 s. Once the
