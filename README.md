@@ -209,7 +209,9 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
   text after an attachment) is one text part, its preferred rendering (HTML, plain, RTF), under the rules for nameless text parts above.
 - EML: tolerated input: a UTF-8 byte-order mark in front of the mail; a quoted transfer-encoding token (`"base64"`); a Content-Type that
   says multipart but cannot be read as one (`multipart / mixed`, `multipart; boundary=...`, `;` `,` `:` in front), which then goes
-  through the boundary recovery below; an attached mail (`message/rfc822`) sent quoted-printable, which is decoded like a base64 one.
+  through the boundary recovery below when its content holds a boundary line (otherwise the part stays text); an attached mail
+  (`message/rfc822`) sent quoted-printable, decoded only when it really is encoded (every `=` is an escape or a soft line break and a
+  header of the inner mail carries `=3D`); raw text under that label is left as it is.
 - MSG: the body is chosen in the order HTML (0x1013, bytes as stored), then HTML unwrapped from an encapsulated RTF (`\fromhtml1`),
   then plain text turned into minimal HTML, then the raw RTF as `.rtf`. An ordinary, non-encapsulated RTF is not converted.
 - MSG: if the HTML or RTF body is too large for the remaining budget, the plain text is used instead. The same holds for an

@@ -195,6 +195,50 @@ def test_a_sloppy_nested_multipart_content_type_keeps_the_attachment():
     assert seen.get("in.pdf") == PDF, list(_flat(out))
 
 
+@pytest.mark.parametrize("raw, expected", [
+    ("multipart / mixed; boundary=B", "mixed"), ("multipart; boundary=B", "mixed"), ("; multipart/related, x", "related"),
+    ("multipart" + " " * 50 + "; b=1", "mixed"), ("multipart" + " " * 50 + "x", None), ("multipartx; b", None),
+    ("multipart/ " + " " * 50 + "x y", None), ("text/plain", None), ("", None),
+])
+def test_the_sloppy_multipart_reader(raw, expected):
+    assert archives._sloppy_multipart_subtype(raw) == expected
+
+
+def test_a_long_blank_run_in_a_sloppy_content_type_is_read_in_linear_time():
+    """Audit 2026-12-20, F1: 'multipart' + 15 000 blanks + 'x' cost 3.3 s per part (two adjacent \\s* in one regex). Hang guard
+    in a child process: 200 000 blanks take minutes when quadratic, milliseconds when linear."""
+    import os
+    import subprocess
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(archives.__file__)))
+    code = ("import sys; sys.path.insert(0, %r)\nfrom belegtool_archives import archives\n"
+            "assert archives._sloppy_multipart_subtype('multipart' + ' ' * 200000 + 'x') is None\n"
+            "assert archives._sloppy_multipart_subtype(';' * 200000 + 'x') is None\n"
+            "assert archives._sloppy_multipart_subtype('multipart/' + ' ' * 200000 + 'x' * 200000 + ' y') is None\n") % (root,)
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+
+
+def test_a_multipart_label_without_any_boundary_line_keeps_the_text():
+    """Audit F2: 'multipart; charset=utf-8' over plain text was turned into the 'MIME-Struktur nicht lesbar' stub."""
+    out, seen = _run(_mp(b"mixed", [_part(b"text/plain", b"", b"Body"),
+                                    b"Content-Type: multipart; charset=utf-8\r\n\r\nplain text here\r\n"]))
+    assert not any("MIME-Struktur" in n for n in _flat(out)), list(_flat(out))
+    top = archives.extract_email_to_structure(H + b"Content-Type: multipart; charset=utf-8\r\n\r\nplain text here\r\n",
+                                              convert_member=Rec())
+    assert [n["name"] for n in top] == [BODY_NAME + ".txt"]
+
+
+def test_an_attached_mail_only_labelled_quoted_printable_is_not_decoded():
+    """Audit F3: raw text under a quoted-printable label lost its '=3D' and '=41=42' ('a= b, AB')."""
+    inner = b"From: x@y\r\nSubject: in\r\n\r\na=3D b, =41=42\r\n"
+    out, seen = _run(_forward(inner, b"Content-Type: message/rfc822\r\nContent-Transfer-Encoding: quoted-printable"))
+    assert seen["in.txt"].rstrip() == b"a=3D b, =41=42", seen
+    inner = (b"From: x@y\r\nSubject: in\r\nContent-Type: text/plain; charset=utf-8\r\n\r\na=3D b\r\n")
+    out, seen = _run(_forward(inner, b"Content-Type: message/rfc822\r\nContent-Transfer-Encoding: quoted-printable"))
+    assert seen["in.txt"].rstrip() == b"a=3D b", seen                 # a raw '=' (charset=utf-8): not QP text
+
+
 def test_a_text_part_mentioning_multipart_is_left_alone():
     out, seen = _run(H + b"Content-Type: text/plain\r\n\r\nmultipart; boundary=B\r\n--B\r\nnot a part\r\n")
     assert [n["name"] for n in out] == [BODY_NAME + ".txt"]

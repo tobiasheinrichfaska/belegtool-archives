@@ -1280,6 +1280,16 @@ def _verbatim_bytes(msg) -> bytes:
 
 
 _KNOWN_CTE = ("base64", "quoted-printable")
+_RE_QP_RAW_EQUALS = re.compile(rb"=(?![0-9A-Fa-f]{2}|\r\n|\n|\r|\Z)")    # an '=' that QP would have encoded
+
+
+def _looks_quoted_printable(inner, content: bytes) -> bool:
+    """An attached mail labelled quoted-printable is decoded only when it really is: every '=' is an escape or a soft
+    line break, AND a header of the inner mail carries an encoded '=' (``boundary=3D...``, ``charset=3D...``). Raw text
+    under the label stays as it is (``a=3D b`` was turned into ``a= b``); in doubt nothing is changed."""
+    if _RE_QP_RAW_EQUALS.search(content):
+        return False
+    return any("=3D" in str(v).upper() for _, v in inner.raw_items())
 
 
 def _normalize_transfer_encodings(msg) -> None:
@@ -1298,24 +1308,51 @@ def _normalize_transfer_encodings(msg) -> None:
 
 # A Content-Type that still says multipart but that the stdlib cannot read as one ('multipart / mixed', 'multipart;
 # boundary=...', junk in front): the stdlib falls back to text/plain and the whole MIME source became the body text.
-_RE_SLOPPY_MULTIPART = re.compile(r"[\s;,:]*multipart\s*(?:/\s*([A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*))?\s*(?=[;,]|\Z)",
-                                  re.IGNORECASE)
+_RE_MIME_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*")
+_BLANKS = " \t\r\n"
 
 
-def _fix_sloppy_multipart(part) -> bool:
-    """Rewrite such a Content-Type to ``multipart/<subtype>`` (``mixed`` when it names none), keeping its parameters;
-    the part is then a broken multipart for the boundary recovery. True when it was rewritten."""
-    if part.is_multipart() or part.get_content_maintype() == "multipart":
+def _sloppy_multipart_subtype(raw: str) -> Optional[str]:
+    """The subtype of such a value (``mixed`` when it names none), else None. Linear: strip() and one token match
+    only (a regex with two adjacent ``\\s*`` was quadratic in a run of blanks, 3.3 s for 15 000)."""
+    s = raw.lstrip(_BLANKS + ";,:")
+    if s[:9].lower() != "multipart":
+        return None
+    s = s[9:].lstrip(_BLANKS)
+    sub = "mixed"
+    if s.startswith("/"):
+        s = s[1:].lstrip(_BLANKS)
+        m = _RE_MIME_TOKEN.match(s)
+        if m is None:
+            return None
+        sub = m.group(0).lower()
+        s = s[m.end():].lstrip(_BLANKS)
+    return sub if not s or s[0] in ";," else None
+
+
+def _fix_sloppy_multipart(part, not_multipart: bool = False) -> bool:
+    """Rewrite such a Content-Type to ``multipart/<subtype>``, keeping its parameters, when a boundary line can be found
+    in the content; the part is then a broken multipart for the boundary recovery. True when it was rewritten. Without
+    a boundary line the part stays as it was (plain text under a 'multipart; charset=...' label keeps its text)."""
+    # not_multipart: the caller already fetched the type (each fetch is charged to the header budget)
+    if part.is_multipart() or (not not_multipart and part.get_content_maintype() == "multipart"):
         return False
     raw = next((v for k, v in part.raw_items() if k.lower() == "content-type"), None)
     if not isinstance(raw, str):
         return False
-    m = _RE_SLOPPY_MULTIPART.match(raw)
-    if m is None:
+    sub = _sloppy_multipart_subtype(raw)
+    if sub is None:
         return False
-    rest = _strip_line_breakers(raw[m.end():]).lstrip(" \t;,")
+    payload = part.get_payload()
+    if not isinstance(payload, str) or _find_boundary(payload) is None:
+        return False
+    head = raw.lstrip(_BLANKS + ";,:")[9:].lstrip(_BLANKS)
+    if head.startswith("/"):
+        head = head[1:].lstrip(_BLANKS)
+        head = head[_RE_MIME_TOKEN.match(head).end():]
+    rest = _strip_line_breakers(head).lstrip(" \t;,")
     try:
-        part.replace_header("Content-Type", "multipart/%s%s" % ((m.group(1) or "mixed").lower(), "; " + rest if rest else ""))
+        part.replace_header("Content-Type", "multipart/%s%s" % (sub, "; " + rest if rest else ""))
     except (_EmlHeaderTooComplex, RecursionError):
         raise
     except Exception:
@@ -1641,7 +1678,7 @@ def _repair_multiparts(msg, pol, data_len: int):
         parent, level = stack.pop()
         parts = parent.get_payload()
         for i, sub in enumerate(parts):
-            if sub.get_content_maintype() != "multipart" and not _fix_sloppy_multipart(sub):
+            if sub.get_content_maintype() != "multipart" and not _fix_sloppy_multipart(sub, not_multipart=True):
                 continue
             if not sub.is_multipart():
                 fixed = attempt(sub, level + 1)
@@ -2061,7 +2098,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                                 content = base64.b64decode(content)
                             except ValueError:
                                 pass  # not base64 after all: hand it over as it is
-                        elif content is not None and cte == "quoted-printable":
+                        elif content is not None and cte == "quoted-printable" and _looks_quoted_printable(inner, content):
                             # RFC 2046 forbids it, some gateways do it: the parser read the still-encoded text
                             # ('=3D' in every parameter, soft line breaks).
                             content = quopri.decodestring(content)
