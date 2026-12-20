@@ -1312,9 +1312,9 @@ _RE_MIME_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*")
 _BLANKS = " \t\r\n"
 
 
-def _sloppy_multipart_subtype(raw: str) -> Optional[str]:
-    """The subtype of such a value (``mixed`` when it names none), else None. Linear: strip() and one token match
-    only (a regex with two adjacent ``\\s*`` was quadratic in a run of blanks, 3.3 s for 15 000)."""
+def _read_sloppy_multipart(raw: str) -> Optional[Tuple[str, str]]:
+    """``(subtype, parameters)`` of such a value (subtype ``mixed`` when it names none), else None. Linear: strip()
+    and one token match only (a regex with two adjacent ``\\s*`` was quadratic in a run of blanks, 3.3 s for 15 000)."""
     s = raw.lstrip(_BLANKS + ";,:")
     if s[:9].lower() != "multipart":
         return None
@@ -1327,7 +1327,14 @@ def _sloppy_multipart_subtype(raw: str) -> Optional[str]:
             return None
         sub = m.group(0).lower()
         s = s[m.end():].lstrip(_BLANKS)
-    return sub if not s or s[0] in ";," else None
+    if s and s[0] not in ";,":
+        return None
+    return sub, s
+
+
+def _sloppy_multipart_subtype(raw: str) -> Optional[str]:
+    found = _read_sloppy_multipart(raw)
+    return found[0] if found else None
 
 
 def _fix_sloppy_multipart(part, not_multipart: bool = False) -> bool:
@@ -1340,17 +1347,14 @@ def _fix_sloppy_multipart(part, not_multipart: bool = False) -> bool:
     raw = next((v for k, v in part.raw_items() if k.lower() == "content-type"), None)
     if not isinstance(raw, str):
         return False
-    sub = _sloppy_multipart_subtype(raw)
-    if sub is None:
+    found = _read_sloppy_multipart(raw)
+    if found is None:
         return False
     payload = part.get_payload()
     if not isinstance(payload, str) or _find_boundary(payload) is None:
         return False
-    head = raw.lstrip(_BLANKS + ";,:")[9:].lstrip(_BLANKS)
-    if head.startswith("/"):
-        head = head[1:].lstrip(_BLANKS)
-        head = head[_RE_MIME_TOKEN.match(head).end():]
-    rest = _strip_line_breakers(head).lstrip(" \t;,")
+    sub, params = found
+    rest = _strip_line_breakers(params).lstrip(" \t;,")
     try:
         part.replace_header("Content-Type", "multipart/%s%s" % (sub, "; " + rest if rest else ""))
     except (_EmlHeaderTooComplex, RecursionError):
