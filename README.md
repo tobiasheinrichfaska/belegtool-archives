@@ -169,6 +169,9 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
   has come before it; a later one is imported as `namenloser Anhang <Zeit>.txt/.html` (see Naming). Such a part with a file name or an
   attachment disposition is an attachment as usual.
 - A nameless `text/plain` / `text/html` part that only repeats the body (same visible text) or is blank (see Naming).
+- **Known limit:** by the same B4 rule a nameless text with its own content still drops without a node in three layouts: a list
+  footer (`text/plain`) behind a `multipart/alternative` body, a text of another type than the body before the first attachment,
+  and a plain text in front of an attachment when the body is an HTML part behind it (the body is picked HTML first, wherever it stands).
 - ZIP directory entries without data, and TAR directories, FIFOs, devices, volume labels and incremental dump directories.
 - macOS metadata in ZIP and TAR, also when nested: the `__MACOSX/` tree, AppleDouble sidecars (`._*`) and `.DS_Store`
   (an archive holding nothing else gets the stub `Nur Systemdateien`). Other dotfiles lose their leading dots (`.hidden.pdf` becomes `hidden.pdf`).

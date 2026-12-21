@@ -40,6 +40,13 @@ Mail text quality (charset labels, text split around attachments):
   part's length plus 1 MiB: a 1-byte part after a 60 MB body costs no more memory than before (measured on a 40 MB body: peak
   216 MB vs 257 MB on main; the first version of this change needed ~1 GB).
 
+Known limits (pre-existing, unchanged by this release):
+
+- A nameless text part can still vanish without a node when the B4 rule takes it for a rendering of the body: a list footer
+  (`text/plain`) behind a `multipart/alternative` body; a text of another type than the body before the first attachment; and a
+  plain text in front of an attachment when the body chosen is an HTML part behind it (the body is picked HTML first, wherever it
+  stands).
+
 ## 0.2.1 - 2026-12-13
 
 Audit of 0.2.0 plus the ZIP name fix. The public API is unchanged.
