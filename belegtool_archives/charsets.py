@@ -47,18 +47,27 @@ WINDOWS_1252 = frozenset({
 ASCII = frozenset({"us-ascii", "ascii", "ansi_x3.4-1968", "iso646-us", "us", "csascii", "iso-ir-6", "cp367", "ibm367"})
 
 # Codecs Python knows that are no mail charset: escape decoders would rewrite the text, the rest raise or mangle.
-_REFUSED = frozenset({"unicode-escape", "raw-unicode-escape", "punycode", "idna", "undefined", "unicode-internal"})
+# mbcs/oem/dbcs follow the Windows locale of the host: the same mail would read differently per machine.
+_REFUSED = frozenset({"unicode-escape", "raw-unicode-escape", "punycode", "idna", "undefined", "unicode-internal",
+                      "mbcs", "oem", "dbcs"})
 _MAX_LABEL = 64          # longer labels are no charset name (IANA names are at most 40 characters)
 
-_C1 = {0xDC00 + b: b for b in (0x81, 0x8D, 0x8F, 0x90, 0x9D)}
+# Single-byte Windows code pages with the browser rule for bytes they leave undefined (WHATWG index: 0x80-0x9F the C1
+# code point, above that U+FFFD). ISO labels mapped onto them (iso-8859-9 -> cp1254, tis-620 -> cp874) keep their letters.
+WINDOWS_SINGLE_BYTE = frozenset({"cp874", "cp1250", "cp1251", "cp1253", "cp1254", "cp1255", "cp1256", "cp1257", "cp1258"})
+_UNDEFINED = {0xDC00 + b: (b if b < 0xA0 else 0xFFFD) for b in range(0x80, 0x100)}
+
+
+def _windows_single_byte(raw: bytes, codec: str) -> str:
+    """WHATWG reading of a single-byte Windows code page: never fails."""
+    try:
+        return raw.decode(codec)
+    except UnicodeDecodeError:
+        return raw.decode(codec, "surrogateescape").translate(_UNDEFINED)
 
 
 def _windows_1252(raw: bytes) -> str:
-    """WHATWG windows-1252: never fails; the five undefined bytes become U+0081 ... like in every browser."""
-    try:
-        return raw.decode("cp1252")
-    except UnicodeDecodeError:
-        return raw.decode("cp1252", "surrogateescape").translate(_C1)
+    return _windows_single_byte(raw, "cp1252")
 
 
 def resolve(label: Optional[str]) -> Optional[str]:
@@ -90,15 +99,24 @@ def resolve(label: Optional[str]) -> Optional[str]:
 
 
 def decode_text(raw: bytes, label: Optional[str]) -> str:
-    """Text of a mail part. Never raises, never silent garbage:
+    """Text of a mail part. Never raises; a byte no step can read ends as a C1 code point (browser rule for the
+    Windows code pages) or U+FFFD. A wrong label can still give wrong letters (that is a guess, not detection):
 
     - windows-1252 family (latin-1 labels included, the browser rule): windows-1252;
     - no label or an ASCII label: UTF-8, else windows-1252;
+    - another single-byte Windows code page (also iso-8859-9, tis-620 ...): strict, else UTF-8, else the browser rule;
     - a resolved codec: that codec, else UTF-8, else windows-1252 (strict), else that codec with U+FFFD;
     - an unresolvable label: UTF-8, else windows-1252 (strict), else windows-1252 with U+FFFD."""
     codec = resolve(label)
     if codec == "windows-1252":
         return _windows_1252(raw)
+    if codec in WINDOWS_SINGLE_BYTE:
+        for c in (codec, "utf-8"):
+            try:
+                return raw.decode(c)
+            except UnicodeDecodeError:
+                continue
+        return _windows_single_byte(raw, codec)
     if codec is None or codec == "ascii":
         try:
             return raw.decode("utf-8")

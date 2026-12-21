@@ -146,8 +146,10 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
   not a rendering of the body are imported under this name (`.txt` / `.html`, decoded by their own charset, handed to the converter
   as UTF-8) — Apple Mail splits the body text around attachments, mailing lists append a footer part. Such a part is skipped
   without a node when it only repeats the body: the same text as the body, one of the body's own `multipart/alternative`
-  renderings or a text imported before (compared after dropping HTML tags, resolving entities and collapsing whitespace), or when
-  it is blank. Other nameless text types become stubs with the same name (`kein Dateiname`, `Kalendereintrag`,
+  renderings or a text imported before (compared as a SHA-256 digest of the visible text: HTML tags of up to 4096 characters
+  dropped, character references resolved, whitespace collapsed; an unclosed or longer `<` stays text), or when it is blank. A
+  source is only compared when it is at most four times as long as the part plus 1 MiB, so a tiny part after a huge body costs
+  no extra memory or time; a repeat outside that bound is imported (a duplicate, never a loss). Other nameless text types become stubs with the same name (`kein Dateiname`, `Kalendereintrag`,
   `Kontakt (vCard)`, see below). A nameless attached mail is named after its subject with `.eml`, without a subject
   `namenloser Anhang <Zeit>.eml` (likewise `.msg` for an embedded message without file and display name). An embedded `.msg` claims only its final
   name (`Bericht` as data plus an embedded `Bericht` give `Bericht` and `Bericht.msg`). An attachment name without any extension gets the content type's
@@ -217,12 +219,19 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
   - no label or an ASCII label: UTF-8, else Windows-1252;
   - labels Python does not know under that spelling, or whose real-world meaning is a superset (`x-mac-roman`, `iso-8859-8-i`,
     `x-sjis` / `shift_jis` → cp932, `gb2312` → gbk, `ks_c_5601-1987` / `euc-kr` → cp949, `big5` → big5hkscs, `windows-874`,
-    `iso-8859-9` → cp1254, `x-cp1250`, `cp-1252`, ...), go through the table;
+    `iso-8859-9` → cp1254, `x-cp1250`, `cp-1252`, ...), go through the table. The superset mappings follow what mailers and
+    browsers mean by these labels (shift_jis text carries NEC/IBM characters, gb2312 text gbk characters); a text that
+    really is the narrower charset decodes the same;
+  - single-byte Windows code pages (cp1250 … cp1258, cp874, also reached via `iso-8859-9`, `tis-620`, `iso-8859-11`): strictly,
+    else as UTF-8, else by the browser rule (a byte the code page leaves undefined becomes its C1 code point at 0x80–0x9F,
+    U+FFFD above), so one stray byte does not turn the whole text into a Windows-1252 guess;
   - a resolved charset is decoded strictly, else as UTF-8, else as Windows-1252, else with the declared charset and visible
     replacement characters (U+FFFD);
-  - an unresolvable label (`x-user-defined`, `unknown-8bit`, a misspelling, over 64 characters) and codecs that are no mail charset
-    (`unicode_escape`, `punycode`, `idna`, `rot13`, `base64`, ...): UTF-8, else Windows-1252, else Windows-1252 with U+FFFD —
-    never C1 control characters or private-use garbage.
+  - an unresolvable label (`x-user-defined`, `unknown-8bit`, a misspelling, over 64 characters), codecs that are no mail charset
+    (`unicode_escape`, `punycode`, `idna`, `rot13`, `base64`, ...) and codecs that follow the host's Windows locale (`mbcs`,
+    `oem`, `dbcs`): UTF-8, else Windows-1252, else Windows-1252 with U+FFFD —
+    no C1 control characters or private-use characters. None of this detects a wrong label: a label that names the wrong
+    charset still gives wrong letters.
 - EML: only the `multipart/alternative` group that holds the body is "renderings of the body". Another such group (a second message
   text after an attachment) is one text part, its preferred rendering (HTML, plain, RTF), under the rules for nameless text parts above.
 - EML: tolerated input: a UTF-8 byte-order mark in front of the mail; a quoted transfer-encoding token (`"base64"`); a Content-Type that

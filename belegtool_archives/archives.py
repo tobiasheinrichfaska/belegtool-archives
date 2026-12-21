@@ -23,7 +23,8 @@ compound the caps:
 
 import base64
 import datetime as _datetime
-import html as _html
+import hashlib
+import html.entities as _html_entities
 import io
 import logging
 import mimetypes
@@ -399,30 +400,86 @@ def _mail_stamp(date: Any) -> str:
     return f"{d.year:04d}-{d.month:02d}-{d.day:02d} {d.hour:02d}-{d.minute:02d}-{d.second:02d}"
 
 
-_MAX_ENTITY_TOKEN = 100   # longer tokens are not unescaped (html.unescape turns a 200k-digit '&#...' into int())
+_KEY_CHUNK = 1 << 14      # characters per piece: the key never holds more words than one piece has
+# A text only counts as a repeat of a source when the source is at most 4x its length plus this slack: comparing then
+# costs no more than the trailing text itself (which the byte budget pays), never a whole 1 GB body for a 1-byte part.
+_REPEAT_SLACK = 1 << 20
+# Bounded quantifiers only, no two of them over the same characters: every start position scans at most 4095 (tag) or
+# 33 (entity) characters and stops at the next '<' (tag), so a run of '<' or of digits stays linear.
+_MAX_TAG = 4096
+_TAG_RE = re.compile(r"<[^<>]{0,4094}>")
+_MAX_ENTITY = 34
+_ENTITY_RE = re.compile(r"&(?:#[0-9]{1,10};?|#[xX][0-9a-fA-F]{1,8};?|[A-Za-z][A-Za-z0-9]{0,31};?)")
 
 
-def _text_key(text: str, ctype: str) -> str:
-    """What a reader sees of a mail text, to tell a repeat of the body from new text: tags dropped (html), entities
-    resolved in short tokens, whitespace collapsed. Linear: str.find walks, no regex over the text."""
-    if ctype == "text/html":
-        pieces = []
-        i, n = 0, len(text)
-        while i < n:
-            j = text.find("<", i)
-            if j < 0:
-                pieces.append(text[i:])
-                break
-            pieces.append(text[i:j])
-            pieces.append(" ")
-            k = text.find(">", j + 1)
-            if k < 0:
-                pieces.append(text[j:])   # an unclosed '<' is kept as text: never call a part blank that is not
-                break
-            i = k + 1
-        words = "".join(pieces).split()
-        text = " ".join(_html.unescape(w) if "&" in w and len(w) <= _MAX_ENTITY_TOKEN else w for w in words)
-    return " ".join(text.split())
+def _entity(m: "re.Match[str]") -> str:
+    """One HTML character reference (html.unescape's rules, but no int() over an unbounded digit run)."""
+    ref = m.group(0)
+    if ref[1] == "#":
+        hexa = ref[2] in "xX"
+        try:
+            n = int(ref[3 if hexa else 2:].rstrip(";"), 16 if hexa else 10)
+        except ValueError:
+            return ref
+        if n == 0 or n > 0x10FFFF or 0xD800 <= n <= 0xDFFF:
+            return "\ufffd"
+        if 0x80 <= n <= 0x9F:
+            return bytes([n]).decode("cp1252", "replace")
+        return chr(n)
+    name = ref[1:]
+    if name in _html_entities.html5:
+        return _html_entities.html5[name]
+    for x in range(len(name.rstrip(";")), 1, -1):   # legacy names without ';' ('&auml' + text)
+        if name[:x] in _html_entities.html5:
+            return _html_entities.html5[name[:x]] + name[x:]
+    return ref
+
+
+def _visible_pieces(text: str, html: bool, chunk: int):
+    """The text in pieces of about ``chunk`` characters, html: tags (``<...>`` up to 4096 characters) as one blank and
+    character references resolved. A piece never ends inside a tag or a reference that could still complete, so the
+    result does not depend on where the pieces are cut (an unclosed or overlong '<' is text)."""
+    n = len(text)
+    if not html:
+        for a in range(0, n, chunk):
+            yield text[a:a + chunk]
+        return
+    pend = ""
+    for a in range(0, n, chunk):
+        c = pend + text[a:a + chunk]
+        cut = len(c)
+        if a + chunk < n:
+            i = c.rfind("<")
+            if i >= 0 and c.find(">", i) < 0 and len(c) - i <= _MAX_TAG:
+                cut = i
+            else:
+                i = c.rfind("&", c.rfind(">") + 1)
+                if i >= 0 and len(c) - i <= _MAX_ENTITY:
+                    cut = i
+        pend = c[cut:]
+        piece = _TAG_RE.sub(" ", c[:cut])
+        yield _ENTITY_RE.sub(_entity, piece) if "&" in piece else piece
+
+
+def _text_key(text: str, ctype: str, chunk: int = _KEY_CHUNK) -> str:
+    """Digest of what a reader sees of a mail text, to tell a repeat of the body from new text ('' when blank): html
+    tags dropped and references resolved, whitespace collapsed. Streamed: memory stays at one piece whatever the word
+    count, and the digest is the same for any piece size."""
+    h = hashlib.sha256()
+    started = in_word = False
+    for piece in _visible_pieces(text, ctype == "text/html", chunk):
+        words = piece.split()
+        if not words:
+            in_word = in_word and not piece
+            continue
+        if piece[0].isspace():
+            in_word = False
+        if not in_word and started:
+            h.update(b" ")
+        started = True
+        h.update(" ".join(words).encode("utf-8", "surrogatepass"))
+        in_word = not piece[-1].isspace()
+    return h.hexdigest() if started else ""
 
 
 def _part_text(part) -> str:
@@ -2015,7 +2072,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
             alt_ids = set()  # text leaves of a multipart/alternative: other renderings of the body
             body_renderings: List[Any] = []  # the body's own alternative group, as _leaves meets it
             text_keys: set = set()  # _text_key of the body, its renderings and every text imported (filled lazily)
-            keyed = [False, 0]  # body keyed yet, renderings keyed so far
+            keyed = [False]  # body keyed yet
+            keyed_renderings: set = set()  # indexes into body_renderings already keyed
             body_path = set()  # ids of the body part and of every multipart above it
             if body_part is not None:
                 parents: Dict[int, Any] = {}
@@ -2052,22 +2110,26 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                 else:
                     yield p
 
-            def _is_repeat(key: str) -> bool:
-                """Is this text the body again (or one of its renderings, or a text imported before)? Each source is
-                decoded and keyed once."""
-                if not keyed[0]:
+            def _is_repeat(key: str, size: int) -> bool:
+                """Is this text (``size`` characters) the body again, one of the body's renderings or a text imported
+                before? A source is keyed once, and only when it is not far larger than the text (_REPEAT_SLACK)."""
+                room = 4 * size + _REPEAT_SLACK
+                if not keyed[0] and body_part is not None and len(body_content) <= room:
                     keyed[0] = True
-                    if body_part is not None:
-                        text_keys.add(_text_key(body_content, content_type))
-                while keyed[1] < len(body_renderings):
-                    r = body_renderings[keyed[1]]
-                    keyed[1] += 1
+                    text_keys.add(_text_key(body_content, content_type))
+                for idx, r in enumerate(body_renderings):
+                    if idx in keyed_renderings:
+                        continue
                     try:
+                        enc = r.get_payload()
+                        if not isinstance(enc, (str, bytes)) or len(enc) > room:
+                            continue
+                        keyed_renderings.add(idx)
                         text_keys.add(_text_key(_part_text(r), r.get_content_type()))
                     except (_EmlHeaderTooComplex, RecursionError):
                         raise
                     except Exception:
-                        pass  # an unreadable rendering repeats nothing
+                        keyed_renderings.add(idx)  # an unreadable rendering repeats nothing
                 return key in text_keys
 
             def _is_cal_file(p):
@@ -2200,7 +2262,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                         if ctype in ("text/plain", "text/html"):
                             text = _part_text(part)
                             key = _text_key(text, ctype)
-                            if not key or _is_repeat(key):
+                            if not key or _is_repeat(key, len(text)):
                                 continue  # blank or the body again: nothing is lost
                             text_keys.add(key)
                             _add_leaf(text.encode("utf-8", "surrogateescape"), _nameless_name(att_stamp, ctype))
