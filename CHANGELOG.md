@@ -2,7 +2,7 @@
 
 Format: newest first. Behaviour changes that a host can notice are marked **(host-visible)**.
 
-## Unreleased
+## 0.2.2 - 2026-12-21
 
 Mail cases that the closed PR #2 branch covered and 0.2.1 did not (its tests run against 0.2.1, 2026-12-20). The public API is unchanged.
 
