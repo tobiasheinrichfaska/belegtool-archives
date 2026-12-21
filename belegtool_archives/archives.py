@@ -23,6 +23,7 @@ compound the caps:
 
 import base64
 import datetime as _datetime
+import html as _html
 import io
 import logging
 import mimetypes
@@ -39,6 +40,7 @@ from email.headerregistry import HeaderRegistry
 from email.parser import BytesFeedParser
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
+from . import charsets as _charsets
 from . import msg_reader
 from . import names as _names
 from .budget import ConvertMember, _Budget, _fmt_size  # noqa: F401  (re-exported: tests use archives._Budget)
@@ -395,6 +397,44 @@ def _mail_stamp(date: Any) -> str:
     if not hasattr(d, "year"):
         d = _system_now()
     return f"{d.year:04d}-{d.month:02d}-{d.day:02d} {d.hour:02d}-{d.minute:02d}-{d.second:02d}"
+
+
+_MAX_ENTITY_TOKEN = 100   # longer tokens are not unescaped (html.unescape turns a 200k-digit '&#...' into int())
+
+
+def _text_key(text: str, ctype: str) -> str:
+    """What a reader sees of a mail text, to tell a repeat of the body from new text: tags dropped (html), entities
+    resolved in short tokens, whitespace collapsed. Linear: str.find walks, no regex over the text."""
+    if ctype == "text/html":
+        pieces = []
+        i, n = 0, len(text)
+        while i < n:
+            j = text.find("<", i)
+            if j < 0:
+                pieces.append(text[i:])
+                break
+            pieces.append(text[i:j])
+            pieces.append(" ")
+            k = text.find(">", j + 1)
+            if k < 0:
+                pieces.append(text[j:])   # an unclosed '<' is kept as text: never call a part blank that is not
+                break
+            i = k + 1
+        words = "".join(pieces).split()
+        text = " ".join(_html.unescape(w) if "&" in w and len(w) <= _MAX_ENTITY_TOKEN else w for w in words)
+    return " ".join(text.split())
+
+
+def _part_text(part) -> str:
+    """Decoded text of a ``text/*`` mail part by its charset label (``charsets.decode_text``: never raises)."""
+    raw: Any = part.get_payload(decode=True) or b""
+    if not isinstance(raw, bytes):
+        raw = b""
+    try:
+        label = part.get_content_charset()
+    except Exception:  # a parameter the stdlib cannot decode: treat as unlabelled
+        label = None
+    return _charsets.decode_text(raw, label if isinstance(label, str) else None)
 
 
 def _nameless_name(stamp: str, ctype: str) -> str:
@@ -1946,16 +1986,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
             }.get(content_type, ".txt")
             body_content = ""
             if body_part is not None:
-                # Declared charset decoded STRICTLY (get_content() would silently
-                # replace bad bytes); else strict utf-8, else cp1252.
-                raw: Any = body_part.get_payload(decode=True) or b""
-                try:
-                    body_content = raw.decode(body_part.get_content_charset() or "us-ascii")
-                except (LookupError, UnicodeError, TypeError):
-                    try:
-                        body_content = raw.decode("utf-8")
-                    except UnicodeDecodeError:
-                        body_content = raw.decode("cp1252", "replace")
+                # The charset ladder of charsets.decode_text (get_content() would silently replace bad bytes).
+                body_content = _part_text(body_part)
 
             # Nur Struktur protokollieren, nie den Mail-Inhalt (PII).
             logger.debug("Body-Länge: %d Zeichen", len(body_content))
@@ -1981,6 +2013,9 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                     result.append(_not_importable(file_name, reason="zu groß"))
 
             alt_ids = set()  # text leaves of a multipart/alternative: other renderings of the body
+            body_renderings: List[Any] = []  # the body's own alternative group, as _leaves meets it
+            text_keys: set = set()  # _text_key of the body, its renderings and every text imported (filled lazily)
+            keyed = [False, 0]  # body keyed yet, renderings keyed so far
             body_path = set()  # ids of the body part and of every multipart above it
             if body_part is not None:
                 parents: Dict[int, Any] = {}
@@ -2005,6 +2040,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                                  if s.get_content_type() in ("text/plain", "text/html", "text/rtf")]
                         if id(p) in body_path:
                             alt_ids.update(id(s) for s in texts)
+                            body_renderings.extend(s for s in texts if id(s) != id(body_part))
                         elif texts:
                             # Another group (a second message text after an attachment): its preferred rendering is
                             # a text part like any other, the rest are renderings of it. It used to vanish whole.
@@ -2015,6 +2051,24 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                         yield from _leaves(sub)
                 else:
                     yield p
+
+            def _is_repeat(key: str) -> bool:
+                """Is this text the body again (or one of its renderings, or a text imported before)? Each source is
+                decoded and keyed once."""
+                if not keyed[0]:
+                    keyed[0] = True
+                    if body_part is not None:
+                        text_keys.add(_text_key(body_content, content_type))
+                while keyed[1] < len(body_renderings):
+                    r = body_renderings[keyed[1]]
+                    keyed[1] += 1
+                    try:
+                        text_keys.add(_text_key(_part_text(r), r.get_content_type()))
+                    except (_EmlHeaderTooComplex, RecursionError):
+                        raise
+                    except Exception:
+                        pass  # an unreadable rendering repeats nothing
+                return key in text_keys
 
             def _is_cal_file(p):
                 return (p.get_content_type() in ("text/calendar", "application/ics")
@@ -2138,9 +2192,19 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                             id(part) in alt_ids
                             or (ctype in ("text/plain", "text/html", "text/rtf") and ctype != content_type
                                 and not after_attachment)):
-                        # Nameless text leaf (calendar/vcard ...): renderings of the body are the text leaves of a
-                        # multipart/alternative, and plain/html/rtf of another type than the body that stand before the
-                        # first attachment (mailers that use multipart/mixed for it). The rest gets a stub.
+                        # Nameless text leaf: renderings of the body are the text leaves of a multipart/alternative,
+                        # and plain/html/rtf of another type than the body that stand before the first attachment
+                        # (mailers that use multipart/mixed for it). Further plain/html text (Apple Mail splits the body
+                        # around attachments, list footers) is imported unless it only repeats the body or is blank;
+                        # other text types (calendar, vCard, csv, rtf ...) get a stub.
+                        if ctype in ("text/plain", "text/html"):
+                            text = _part_text(part)
+                            key = _text_key(text, ctype)
+                            if not key or _is_repeat(key):
+                                continue  # blank or the body again: nothing is lost
+                            text_keys.add(key)
+                            _add_leaf(text.encode("utf-8", "surrogateescape"), _nameless_name(att_stamp, ctype))
+                            continue
                         if ctype == "text/calendar":
                             if has_cal_file is None:
                                 has_cal_file = any(_is_cal_file(q) for q in _leaves(msg))

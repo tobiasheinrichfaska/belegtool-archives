@@ -169,7 +169,9 @@ def test_a_second_alternative_group_is_not_dropped_silently():
     names = list(_flat(out))
     assert seen[BODY_NAME + ".html"] == b"<p>H1</p>"
     others = [n for n in names if not n.startswith(BODY_NAME) and n != "r.pdf"]
-    assert len(others) == 1 and "nicht importierbar" in others[0], names     # one entry for the group, not one per rendering
+    # one entry for the group, not one per rendering; since the trailing-text change it is imported (was a stub)
+    assert others == ["namenloser Anhang 2024-01-01 10-00-00.html"], names
+    assert seen[others[0]] == b"<p>H2</p>"
 
 
 def test_the_alternatives_of_the_body_still_add_nothing():

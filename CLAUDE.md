@@ -45,6 +45,7 @@ nested structure `{"name", "content"|"children"}`. The host injects the member c
 | `belegtool_archives/names.py` | Pure naming helpers: leaf sanitizer, per-folder de-duplication, member path splitting, sibling registry |
 | `belegtool_archives/msg_reader.py` | Own Outlook `.msg` reader (olefile + compressed-rtf, optional extra `msg`), bounded LZFu, code pages |
 | `belegtool_archives/rtf_deencap.py` | RTF de-encapsulation (`\fromhtml`/`\fromtext`), specials bound, incremental decoders |
+| `belegtool_archives/charsets.py` | Mail charset label → Python codec (alias table, WHATWG windows-1252 rule, refused codecs) and `decode_text` (never raises) |
 | `belegtool_archives/codepages.py` | Windows code page id → Python codec table |
 | `belegtool_archives/tar_guard.py` | Metered stream + `TarFile` subclass: bounds what `tarfile` reads and keeps per member header (PAX, GNU long names, sparse maps) |
 | `belegtool_archives/limits.py` | Public caps (`BOMB_CAP_*`), zip refusal predicates, ratio-guard constants |
