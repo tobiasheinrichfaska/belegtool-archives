@@ -28,4 +28,4 @@ __all__ = [
     "BOMB_CAP_ENTRIES",
     "unsupported_zip_member",
 ]
-__version__ = "0.2.1"
+__version__ = "0.2.2"

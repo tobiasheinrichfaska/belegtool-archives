@@ -446,7 +446,7 @@ Behaviour shared with extract-msg is pinned in `tests/test_msg_parity.py`; the d
 
 ## Versioning/Changelog
 
-The version is `0.2.1` (`pyproject.toml`, `belegtool_archives/__init__.py`); see [CHANGELOG.md](CHANGELOG.md) for everything that
+The version is `0.2.2` (`pyproject.toml`, `belegtool_archives/__init__.py`); see [CHANGELOG.md](CHANGELOG.md) for everything that
 changed compared with 0.1.0, including the host-visible behaviour changes (names, stub labels, limits). A host that pins a tag must
 re-run its own tests when moving from `v0.1.0` to `v0.2.0`; the host suite of DigitalerUnterlagenOrdner was run against the 0.2.0 line
 without new failures (24 known Windows-only failures on Linux, identical to 0.1.0).
