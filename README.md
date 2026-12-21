@@ -142,8 +142,14 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
   content type (MSG: `PR_ATTACH_MIME_TAG`; `.bin` when the type or tag is missing or unknown). Two nameless attachments of one mail share the
   time and the extension, so the sibling registry makes them `... .pdf` and `... (2).pdf` (a real attachment that happens to carry such a
   name takes part in the same numbering, in order of appearance). A file name of which the sanitizer leaves nothing (`...`, blanks,
-  zero-width characters) counts as no name. Nameless text parts without an attachment
-  disposition that are not a rendering of the body become stubs with the same name (`kein Dateiname`, `Kalendereintrag`,
+  zero-width characters) counts as no name. Nameless `text/plain` / `text/html` parts without an attachment disposition that are
+  not a rendering of the body are imported under this name (`.txt` / `.html`, decoded by their own charset, handed to the converter
+  as UTF-8) — Apple Mail splits the body text around attachments, mailing lists append a footer part. Such a part is skipped
+  without a node when it only repeats the body: the same text as the body, one of the body's own `multipart/alternative`
+  renderings or a text imported before (compared as a SHA-256 digest of the visible text: HTML tags of up to 4096 characters
+  dropped, character references resolved, whitespace collapsed; an unclosed or longer `<` stays text), or when it is blank. A
+  source is only compared when it is at most four times as long as the part plus 1 MiB, so a tiny part after a huge body costs
+  no extra memory or time; a repeat outside that bound is imported (a duplicate, never a loss). Other nameless text types become stubs with the same name (`kein Dateiname`, `Kalendereintrag`,
   `Kontakt (vCard)`, see below). A nameless attached mail is named after its subject with `.eml`, without a subject
   `namenloser Anhang <Zeit>.eml` (likewise `.msg` for an embedded message without file and display name). An embedded `.msg` claims only its final
   name (`Bericht` as data plus an embedded `Bericht` give `Bericht` and `Bericht.msg`). An attachment name without any extension gets the content type's
@@ -160,8 +166,12 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
   `application/x-pkcs7-signature`, `message/delivery-status`, `message/disposition-notification` and `message/feedback-report`.
 - Mail with `multipart/mixed` (or any multipart) and a NAMELESS `text/plain` / `text/html` part whose type differs from the chosen body: it is
   treated as another rendering of the body and not imported separately (audit finding B4, deliberate). This holds only while no attachment
-  has come before it; a later one becomes a stub (`kein Dateiname`). Such a part with a file name or an attachment disposition is an
-  attachment as usual.
+  has come before it; a later one is imported as `namenloser Anhang <Zeit>.txt/.html` (see Naming). Such a part with a file name or an
+  attachment disposition is an attachment as usual.
+- A nameless `text/plain` / `text/html` part that only repeats the body (same visible text) or is blank (see Naming).
+- **Known limit:** by the same B4 rule a nameless text with its own content still drops without a node in three layouts: a list
+  footer (`text/plain`) behind a `multipart/alternative` body, a text of another type than the body before the first attachment,
+  and a plain text in front of an attachment when the body is an HTML part behind it (the body is picked HTML first, wherever it stands).
 - ZIP directory entries without data, and TAR directories, FIFOs, devices, volume labels and incremental dump directories.
 - macOS metadata in ZIP and TAR, also when nested: the `__MACOSX/` tree, AppleDouble sidecars (`._*`) and `.DS_Store`
   (an archive holding nothing else gets the stub `Nur Systemdateien`). Other dotfiles lose their leading dots (`.hidden.pdf` becomes `hidden.pdf`).
@@ -186,7 +196,8 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
   When a text or HTML body exists, that body is imported instead (no stub).
 - `zu tief verschachtelt`: the nesting limit or the total folder-depth limit is reached, and the container is not opened.
 - `namenloser Anhang <Zeit>.ics` with reason `Kalendereintrag` and `namenloser Anhang <Zeit>.vcf` with reason `Kontakt (vCard)`: nameless calendar or vCard parts WITHOUT an
-  attachment disposition (with one they are leaves of the same name). Other nameless text parts get the reason `kein Dateiname`.
+  attachment disposition (with one they are leaves of the same name). Other nameless text parts that are not plain text or HTML
+  (`text/csv`, `text/rtf`, ...) get the reason `kein Dateiname`.
 - `zu groß`: the part does not fit the remaining byte budget, or the body is over the cap.
 - MSG attachments that carry no data get the reasons `Anhang ohne Daten`, `Verknüpfung statt Datei nicht unterstützt`,
   `Web-Verweis nicht unterstützt` or `benutzerdefinierter Anhang nicht unterstützt`.
@@ -203,8 +214,27 @@ budget through `archives._new_budget(convert_member)`, which reads the current c
 **Mail bodies:**
 
 - EML: the body is chosen by MIME type in the order HTML, plain text, RTF; a text part with a file name (`inline; filename=r.html`) is a
-  file, not the body, as long as the mail has another text part (a mail whose only text is named keeps it as its body). The body text is decoded with the declared charset, strictly;
-  if that fails it is tried as UTF-8, then as Windows-1252 with replacement characters.
+  file, not the body, as long as the mail has another text part (a mail whose only text is named keeps it as its body). Mail text (the body and further
+  text parts) is decoded by its charset label (`belegtool_archives/charsets.py`, a data table, never raises):
+  - the latin-1 family (`iso-8859-1`, `latin1`, `l1`, `cp819`, ...) and `windows-1252` are read as Windows-1252, the rule of every
+    browser (WHATWG): a euro sign or „quotes“ under a latin-1 label survive; the five bytes Windows-1252 leaves undefined keep
+    their latin-1 meaning;
+  - no label or an ASCII label: UTF-8, else Windows-1252;
+  - labels Python does not know under that spelling, or whose real-world meaning is a superset (`x-mac-roman`, `iso-8859-8-i`,
+    `x-sjis` / `shift_jis` → cp932, `gb2312` → gbk, `ks_c_5601-1987` / `euc-kr` → cp949, `big5` → big5hkscs, `windows-874`,
+    `iso-8859-9` → cp1254, `x-cp1250`, `cp-1252`, ...), go through the table. The superset mappings follow what mailers and
+    browsers mean by these labels (shift_jis text carries NEC/IBM characters, gb2312 text gbk characters); a text that
+    really is the narrower charset decodes the same;
+  - single-byte Windows code pages (cp1250 … cp1258, cp874, also reached via `iso-8859-9`, `tis-620`, `iso-8859-11`): strictly,
+    else as UTF-8, else by the browser rule (a byte the code page leaves undefined becomes its C1 code point at 0x80–0x9F,
+    U+FFFD above), so one stray byte does not turn the whole text into a Windows-1252 guess;
+  - a resolved charset is decoded strictly, else as UTF-8, else as Windows-1252, else with the declared charset and visible
+    replacement characters (U+FFFD);
+  - an unresolvable label (`x-user-defined`, `unknown-8bit`, a misspelling, over 64 characters), codecs that are no mail charset
+    (`unicode_escape`, `punycode`, `idna`, `rot13`, `base64`, ...) and codecs that follow the host's Windows locale (`mbcs`,
+    `oem`, `dbcs`): UTF-8, else Windows-1252, else Windows-1252 with U+FFFD —
+    no C1 control characters or private-use characters. None of this detects a wrong label: a label that names the wrong
+    charset still gives wrong letters.
 - EML: only the `multipart/alternative` group that holds the body is "renderings of the body". Another such group (a second message
   text after an attachment) is one text part, its preferred rendering (HTML, plain, RTF), under the rules for nameless text parts above.
 - EML: tolerated input: a UTF-8 byte-order mark in front of the mail; a quoted transfer-encoding token (`"base64"`); a Content-Type that

@@ -19,6 +19,34 @@ Mail cases that the closed PR #2 branch covered and 0.2.1 did not (its tests run
   front) goes through the boundary recovery when its content holds a boundary line; the whole MIME source used to become the body
   text, the attachments inside it hidden. The value is read in linear time (no regex over runs of blanks).
 
+Mail text quality (charset labels, text split around attachments):
+
+- **(host-visible)** Charset labels of mail text go through a data table (`charsets.py`): a latin-1 label is read as Windows-1252 like
+  in every browser (a euro sign or „quotes“ became the C1 controls U+0080 / U+0084 / U+0093); labels Python does not know or reads
+  narrower than mailers mean them (`x-mac-roman`, `iso-8859-8-i`, `x-sjis`, `shift_jis`, `gb2312`, `ks_c_5601-1987`, `windows-874`,
+  `x-cp1250`, ...) use the equivalent codec instead of being guessed as Windows-1252 (mojibake). A label that cannot be resolved ends
+  in visible replacement characters instead of C1 controls; `unicode_escape`, `punycode`, `idna`, the host-locale codecs `mbcs` /
+  `oem` / `dbcs` and other non-mail codecs are never applied to mail text. Single-byte Windows code pages (also `iso-8859-9` →
+  cp1254, `tis-620` / `iso-8859-11` → cp874) keep their letters beside a byte they leave undefined (browser rule: C1 code point
+  or U+FFFD) instead of falling to a Windows-1252 guess.
+- **(host-visible, intended)** Superset readings: `shift_jis` / `sjis` → cp932, `gb2312` / `euc-cn` → gbk, `euc-kr` /
+  `ks_c_5601-1987` → cp949, `big5` → big5hkscs, `iso-8859-9` → cp1254, `tis-620` / `iso-8859-11` → cp874 (what mailers and browsers
+  mean by these labels). Text in the narrower charset decodes the same; text using the extensions no longer becomes mojibake.
+- **(host-visible)** A nameless `text/plain` / `text/html` part that is not a rendering of the body is imported as
+  `namenloser Anhang <Zeit>.txt` / `.html` (Apple Mail splits the body around attachments; list footers); 0.2.1 gave it the stub
+  `kein Dateiname` and its text was lost. A part that only repeats the body (or one of its renderings, or an earlier imported text)
+  or is blank adds nothing. Other nameless text types (`text/csv`, `text/rtf`, ...) keep the stub. The comparison streams a SHA-256
+  digest of the visible text (memory of one 16 K piece, bounded regexes only) and only looks at sources at most four times the
+  part's length plus 1 MiB: a 1-byte part after a 60 MB body costs no more memory than before (measured on a 40 MB body: peak
+  216 MB vs 257 MB on main; the first version of this change needed ~1 GB).
+
+Known limits (pre-existing, unchanged by this release):
+
+- A nameless text part can still vanish without a node when the B4 rule takes it for a rendering of the body: a list footer
+  (`text/plain`) behind a `multipart/alternative` body; a text of another type than the body before the first attachment; and a
+  plain text in front of an attachment when the body chosen is an HTML part behind it (the body is picked HTML first, wherever it
+  stands).
+
 ## 0.2.1 - 2026-12-13
 
 Audit of 0.2.0 plus the ZIP name fix. The public API is unchanged.

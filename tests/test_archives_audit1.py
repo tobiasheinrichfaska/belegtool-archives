@@ -273,7 +273,9 @@ def test_a_part_that_cannot_be_processed_is_a_stub_and_the_rest_imports(monkeypa
 def test_a_plain_text_part_beside_an_html_body_is_not_dropped():
     note = b"Content-Type: text/plain\n\nNEUE IBAN"
     names = _names(archives.extract_email_to_structure(_mixed(HTML, GOOD, note)))
-    assert any("(kein Dateiname)" in n for n in names)
+    # imported as a nameless text node since the trailing-text change (was the stub 'kein Dateiname')
+    assert any(n.startswith("namenloser Anhang ") and n.endswith(".txt") for n in names), names
+    assert not any("kein Dateiname" in n for n in names), names
 
 
 def test_the_plain_rendering_of_an_alternative_stays_silent():
