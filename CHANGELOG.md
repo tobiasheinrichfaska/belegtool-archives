@@ -2,6 +2,23 @@
 
 Format: newest first. Behaviour changes that a host can notice are marked **(host-visible)**.
 
+## Unreleased
+
+Mail cases that the closed PR #2 branch covered and 0.2.1 did not (its tests run against 0.2.1, 2026-12-20). The public API is unchanged.
+
+- **(host-visible)** An `.eml` that starts with a UTF-8 byte-order mark is read; it was refused as `Ungültige MSG-Datei`.
+- **(host-visible)** A text part with a file name (`Content-Disposition: inline; filename=r.html`) is an attachment, not the body, when the
+  mail has another text part: it took the place of the body, and the real body text was lost without a word.
+- **(host-visible)** A second `multipart/alternative` group (after an attachment) no longer vanishes: its preferred rendering follows the
+  rules for nameless text parts (a stub `kein Dateiname` after an attachment).
+- An attached mail and a re-parsed broken multipart keep their payload bytes: a lone CR in a `binary` attachment became LF, every CRLF
+  LF; a broken multipart with 8-bit bytes could not be recovered at all (raw text + `MIME-Struktur nicht lesbar` instead of its parts).
+- An attached mail sent quoted-printable is decoded (`3Da.pdf` and `=3D` in the data before), but only when it really is encoded;
+  raw text under that label stays unchanged. A quoted transfer-encoding token (`"base64"`) is understood (the converter got the base64 text).
+- **(host-visible)** A Content-Type that says multipart but cannot be read as one (`multipart / mixed`, `multipart; boundary=...`, junk in
+  front) goes through the boundary recovery when its content holds a boundary line; the whole MIME source used to become the body
+  text, the attachments inside it hidden. The value is read in linear time (no regex over runs of blanks).
+
 ## 0.2.1 - 2026-12-13
 
 Audit of 0.2.0 plus the ZIP name fix. The public API is unchanged.

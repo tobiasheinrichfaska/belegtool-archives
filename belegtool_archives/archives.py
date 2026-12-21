@@ -27,12 +27,14 @@ import io
 import logging
 import mimetypes
 import os
+import quopri
 import re
 import stat
 import struct
 import unicodedata
 import zipfile
 from email import policy
+from email.generator import BytesGenerator
 from email.headerregistry import HeaderRegistry
 from email.parser import BytesFeedParser
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -1247,6 +1249,167 @@ class _VerbatimPolicy(policy.Compat32):
 _VERBATIM = _VerbatimPolicy(verify_generated_headers=False)
 
 
+class _VerbatimGenerator(BytesGenerator):
+    """Writes every parsed payload (body, unsplit multipart, preamble, epilogue) exactly as the parser stored it. The
+    stdlib generator re-splits payload text into lines and joins them with the policy's separator: a lone CR in a
+    ``binary`` attachment became LF, every CRLF LF; an unsplit multipart with 8-bit bytes could not be written at all
+    (``get_payload()`` hands back U+FFFD there), so its boundary recovery failed."""
+
+    def _write_lines(self, lines):
+        if lines:
+            self.write(lines)
+
+    def _handle_text(self, msg):
+        if isinstance(msg._payload, str):
+            self.write(msg._payload)
+        else:
+            super()._handle_text(msg)
+
+    def _handle_multipart(self, msg):
+        if isinstance(msg._payload, str):
+            self.write(msg._payload)
+        else:
+            super()._handle_multipart(msg)
+
+
+def _verbatim_bytes(msg) -> bytes:
+    """``msg`` serialized for a re-parse: header lines as stored (``_VERBATIM``), payload bytes unchanged."""
+    fp = io.BytesIO()
+    _VerbatimGenerator(fp, mangle_from_=False, policy=_VERBATIM).flatten(msg, unixfrom=False)
+    return fp.getvalue()
+
+
+_KNOWN_CTE = ("base64", "quoted-printable")
+_RE_QP_RAW_EQUALS = re.compile(rb"=(?![0-9A-Fa-f]{2}|\r\n|\n|\r|\Z)")    # an '=' that QP would have encoded
+
+
+def _looks_quoted_printable(inner, content: bytes) -> bool:
+    """An attached mail labelled quoted-printable is decoded only when it really is: every '=' is an escape or a soft
+    line break, AND a header of the inner mail carries an encoded '=' (``boundary=3D...``, ``charset=3D...``). Raw text
+    under the label stays as it is (``a=3D b`` was turned into ``a= b``); in doubt nothing is changed."""
+    if _RE_QP_RAW_EQUALS.search(content):
+        return False
+    return any("=3D" in str(v).upper() for _, v in inner.raw_items())
+
+
+def _normalize_transfer_encodings(msg) -> None:
+    """A quoted transfer-encoding token (``"base64"``, ``'base64'``) is not recognised by the stdlib, which then hands
+    the still-encoded text over as the content: rewrite it to the bare token. Reads the raw header values (no parse)."""
+    for part in msg.walk():
+        for name, value in part.raw_items():
+            if name.lower() != "content-transfer-encoding":
+                continue
+            if isinstance(value, str):
+                token = value.strip().strip("\"'").strip().lower()
+                if token in _KNOWN_CTE and value.strip().lower() != token:
+                    part.replace_header("Content-Transfer-Encoding", token)
+            break
+
+
+# A Content-Type that still says multipart but that the stdlib cannot read as one ('multipart / mixed', 'multipart;
+# boundary=...', junk in front): the stdlib falls back to text/plain and the whole MIME source became the body text.
+_RE_MIME_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*")
+_BLANKS = " \t\r\n"
+
+
+def _read_sloppy_multipart(raw: str) -> Optional[Tuple[str, str]]:
+    """``(subtype, parameters)`` of such a value (subtype ``mixed`` when it names none), else None. Linear: strip()
+    and one token match only (a regex with two adjacent ``\\s*`` was quadratic in a run of blanks, 3.3 s for 15 000)."""
+    s = raw.lstrip(_BLANKS + ";,:")
+    if s[:9].lower() != "multipart":
+        return None
+    s = s[9:].lstrip(_BLANKS)
+    sub = "mixed"
+    if s.startswith("/"):
+        s = s[1:].lstrip(_BLANKS)
+        m = _RE_MIME_TOKEN.match(s)
+        if m is None:
+            return None
+        sub = m.group(0).lower()
+        s = s[m.end():].lstrip(_BLANKS)
+    if s and s[0] not in ";,":
+        return None
+    return sub, s
+
+
+def _sloppy_multipart_subtype(raw: str) -> Optional[str]:
+    found = _read_sloppy_multipart(raw)
+    return found[0] if found else None
+
+
+def _fix_sloppy_multipart(part, not_multipart: bool = False) -> bool:
+    """Rewrite such a Content-Type to ``multipart/<subtype>``, keeping its parameters, when a boundary line can be found
+    in the content; the part is then a broken multipart for the boundary recovery. True when it was rewritten. Without
+    a boundary line the part stays as it was (plain text under a 'multipart; charset=...' label keeps its text)."""
+    # not_multipart: the caller already fetched the type (each fetch is charged to the header budget)
+    if part.is_multipart() or (not not_multipart and part.get_content_maintype() == "multipart"):
+        return False
+    raw = next((v for k, v in part.raw_items() if k.lower() == "content-type"), None)
+    if not isinstance(raw, str):
+        return False
+    found = _read_sloppy_multipart(raw)
+    if found is None:
+        return False
+    payload = part.get_payload()
+    if not isinstance(payload, str) or _find_boundary(payload) is None:
+        return False
+    sub, params = found
+    rest = _strip_line_breakers(params).lstrip(" \t;,")
+    try:
+        part.replace_header("Content-Type", "multipart/%s%s" % (sub, "; " + rest if rest else ""))
+    except (_EmlHeaderTooComplex, RecursionError):
+        raise
+    except Exception:
+        return False
+    return part.get_content_maintype() == "multipart"
+
+
+def _body_candidates(part, prefs):
+    """Like ``email.message.MIMEPart._find_body``, yielding ``(priority, has a file name, part)``: a text part with a
+    file name is the body only when there is no other (an inline ``r.html`` took the place of the real body, which then
+    vanished)."""
+    if part.is_attachment():
+        return
+    maintype, _, subtype = part.get_content_type().partition("/")
+    if maintype == "text":
+        if subtype in prefs:
+            yield prefs.index(subtype), bool(part.get_filename()), part
+        return
+    if maintype != "multipart" or not part.is_multipart():
+        return
+    if subtype != "related":
+        for sub in part.iter_parts():
+            yield from _body_candidates(sub, prefs)
+        return
+    candidate = None
+    start = part.get_param("start")
+    if start:
+        for sub in part.iter_parts():
+            if sub["content-id"] == start:
+                candidate = sub
+                break
+    if candidate is None:
+        subs = part.get_payload()
+        candidate = subs[0] if subs else None
+    if candidate is not None:
+        yield from _body_candidates(candidate, prefs)
+
+
+def _pick_body(msg, prefs=("html", "plain", "rtf")):
+    """The body part; a mail whose only text is a named part keeps that part as its body (as before)."""
+    best, body = len(prefs), None
+    named_best, named_body = len(prefs), None
+    for prio, named, part in _body_candidates(msg, prefs):
+        if named:
+            if prio < named_best:
+                named_best, named_body = prio, part
+        elif prio < best:
+            best, body = prio, part
+            if prio == 0:
+                break
+    return body if body is not None else named_body
+
+
 def _scan_eml_bytes(data: bytes) -> None:
     """O(n) raw-bytes pre-scan before the stdlib parses anything: a header group (a 'Name: value' line plus its folded
     continuation lines) longer than ``_EML_MAX_HEADER_GROUP`` (fields we parse structurally, except Subject and Content-ID, which are
@@ -1334,7 +1497,7 @@ def _recover_multipart(part, pol):
         extra = "".join("; %s=%s" % (_strip_line_breakers(k), q(v))
                         for k, v in part.get_params()[1:] if k.lower() != "boundary" and isinstance(v, str) and k)
         part.replace_header("Content-Type", '%s%s; boundary=%s' % (part.get_content_type(), extra, q(cand)))
-        fixed = _parse_eml(part.as_bytes(policy=_VERBATIM), pol)
+        fixed = _parse_eml(_verbatim_bytes(part), pol)
         if fixed.is_multipart() and fixed.get_payload():
             setattr(fixed, "_gwg_recovered", True)      # its preamble / epilogue are imported (extract_email_to_structure)
             return fixed
@@ -1507,6 +1670,7 @@ def _repair_multiparts(msg, pol, data_len: int):
 
     original = msg
     top_broken = False
+    _fix_sloppy_multipart(msg)
     if _is_broken_multipart(msg):
         fixed = attempt(msg, 0)
         if fixed is None:
@@ -1518,7 +1682,7 @@ def _repair_multiparts(msg, pol, data_len: int):
         parent, level = stack.pop()
         parts = parent.get_payload()
         for i, sub in enumerate(parts):
-            if sub.get_content_maintype() != "multipart":
+            if sub.get_content_maintype() != "multipart" and not _fix_sloppy_multipart(sub, not_multipart=True):
                 continue
             if not sub.is_multipart():
                 fixed = attempt(sub, level + 1)
@@ -1727,6 +1891,8 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
 
     # .eml
     if not is_cfb:
+        if data.startswith(b"\xef\xbb\xbf"):   # a UTF-8 byte-order mark written by an editor: the header starts behind it
+            data = data[3:]
         # Cheap pre-scan BEFORE the MIME tree is built: every part costs a boundary line
         # ('--...'); 100k parts are 0.5 MB of input but ~45 s of parsing.
         max_boundaries = 20 * budget.max_members
@@ -1755,6 +1921,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
             msg, mime_broken = _repair_multiparts(msg, pol, len(data))
             if mime_broken:
                 msg.set_type("text/plain")
+            _normalize_transfer_encodings(msg)
 
             # Kein From/Subject ins Log (PII) — nur dass das Parsing lief.
             logger.debug("EML-Parsing abgeschlossen")
@@ -1765,7 +1932,7 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
 
             # Body extrahieren
             logger.debug("Suche Mail-Body mit Priorität (html, plain, rtf)")
-            body_part = msg.get_body(preferencelist=("html", "plain", "rtf"))
+            body_part = _pick_body(msg)
             if body_part is not None:     # NOT truthiness: a part without headers has len 0
                 logger.debug("Body gefunden: Content-Type = %s", body_part.get_content_type())
             else:
@@ -1814,15 +1981,37 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                     result.append(_not_importable(file_name, reason="zu groß"))
 
             alt_ids = set()  # text leaves of a multipart/alternative: other renderings of the body
+            body_path = set()  # ids of the body part and of every multipart above it
+            if body_part is not None:
+                parents: Dict[int, Any] = {}
+                stack = [msg]
+                while stack:
+                    q = stack.pop()
+                    if q.is_multipart():      # the payload list only: no header fetch, nothing charged twice
+                        for sub in q.get_payload():
+                            parents[id(sub)] = q
+                            stack.append(sub)
+                q = body_part
+                while q is not None:
+                    body_path.add(id(q))
+                    q = parents.get(id(q))
 
             def _leaves(p):
                 # Like walk(), but a message/rfc822 part is ONE leaf: its inner parts
                 # must not be flattened into the top level.
                 if p.get_content_maintype() == "multipart" and p.is_multipart():
+                    if p.get_content_subtype() == "alternative":
+                        texts = [s for s in p.iter_parts()
+                                 if s.get_content_type() in ("text/plain", "text/html", "text/rtf")]
+                        if id(p) in body_path:
+                            alt_ids.update(id(s) for s in texts)
+                        elif texts:
+                            # Another group (a second message text after an attachment): its preferred rendering is
+                            # a text part like any other, the rest are renderings of it. It used to vanish whole.
+                            keep = min(texts, key=lambda s: ("text/html", "text/plain", "text/rtf").index(
+                                s.get_content_type()))
+                            alt_ids.update(id(s) for s in texts if s is not keep)
                     for sub in p.iter_parts():
-                        if (p.get_content_subtype() == "alternative"
-                                and sub.get_content_type() in ("text/plain", "text/html", "text/rtf")):
-                            alt_ids.add(id(sub))
                         yield from _leaves(sub)
                 else:
                     yield p
@@ -1904,15 +2093,19 @@ def extract_email_to_structure(path_or_bytes: Union[str, bytes, io.BytesIO], con
                         # Attached mail: hand the inner message over as a nested .eml container.
                         inner = part.get_payload(0) if part.is_multipart() else None
                         try:
-                            content = inner.as_bytes(policy=_VERBATIM) if inner is not None else None
+                            content = _verbatim_bytes(inner) if inner is not None else None
                         except Exception:
                             content = None
-                        if (content is not None and inner is not None and not inner.keys()
-                                and str(part.get("Content-Transfer-Encoding") or "").strip().lower() == "base64"):
+                        cte = str(part.get("Content-Transfer-Encoding") or "").strip().lower()
+                        if content is not None and inner is not None and not inner.keys() and cte == "base64":
                             try:
                                 content = base64.b64decode(content)
                             except ValueError:
                                 pass  # not base64 after all: hand it over as it is
+                        elif content is not None and cte == "quoted-printable" and _looks_quoted_printable(inner, content):
+                            # RFC 2046 forbids it, some gateways do it: the parser read the still-encoded text
+                            # ('=3D' in every parameter, soft line breaks).
+                            content = quopri.decodestring(content)
                         if not named:
                             subj = str(inner["subject"] or "") if inner is not None else ""
                             fname = (_safe_leaf_name(subj, "Anhang") if _has_name(subj)
